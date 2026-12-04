@@ -35,3 +35,7 @@ hound = "3.5"
 # The stream's write-deadline tests fix their sockets' buffer sizes, which std can't set.
 socket2 = "=0.6.5"
 songrec-lib = "=0.5.4"
+
+# `cargo kani` sets cfg(kani); it gates the proofs in src/appliance_health_proofs.rs.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

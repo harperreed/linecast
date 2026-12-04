@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# ABOUTME: Proves the safe-mode promises of core/src/appliance_health.rs with Kani, for every input.
+# ABOUTME: Run it after any change to that file; .claude/skills/verify-health/SKILL.md explains a failure.
+#
+# Usage: scripts/verify-health [harness-name]
+#   No argument: every proof in core/src/appliance_health_proofs.rs.
+#   One argument: only the proofs whose name contains it (a partial run; it does not qualify a change).
+# Exit 0: every proof holds and every cover case was reached. Exit 1: a proof failed. Exit 2: setup.
+set -uo pipefail
+
+cd "$(dirname "$0")/.." || exit 2
+PROOFS=core/src/appliance_health_proofs.rs
+OUT=target/verify-health
+LOG="$OUT/kani.log"
+KANI_VERSION=0.68.0
+
+fail_setup() {
+  echo "FAIL  setup: $*" >&2
+  exit 2
+}
+
+mise_env="$(mise env -s bash)" || fail_setup 'mise env failed; run `mise trust && mise install`'
+eval "$mise_env"
+command -v cargo-kani > /dev/null || fail_setup 'cargo-kani is missing; run `mise install`'
+[[ "$(cargo kani --version 2> /dev/null)" == *"$KANI_VERSION"* ]] \
+  || fail_setup "cargo-kani is not $KANI_VERSION (mise.toml pins it); run \`mise install\`"
+[[ -d "$HOME/.kani/kani-$KANI_VERSION" ]] \
+  || fail_setup 'the Kani bundle is missing; run `mise run kani-toolchain`'
+
+# Kani and CBMC write large temporary files; the shared /tmp has a small per-user quota.
+mkdir -p "$OUT/tmp" || fail_setup "cannot create $OUT/tmp"
+export TMPDIR="$PWD/$OUT/tmp"
+
+args=(kani -p esp-shazam-core -Z stubbing)
+[[ $# -ge 1 ]] && args+=(--harness "$1")
+cargo "${args[@]}" > "$LOG" 2>&1
+kani_exit=$?
+
+status=0
+# One line per proof: Kani prints the harness name, then its verdict.
+awk '
+  /^Checking harness / { name = $3; sub(/\.\.\.$/, "", name); sub(/^.*::/, "", name) }
+  /^VERIFICATION:- /   { printf "%-5s %s\n", ($2 == "SUCCESSFUL" ? "ok" : "FAIL"), name }
+' "$LOG"
+
+if grep -q '^VERIFICATION:- FAILED' "$LOG"; then
+  status=1
+  echo
+  echo 'Failed checks (harness, then what did not hold):'
+  awk '
+    /^Checking harness / { name = $3; sub(/\.\.\.$/, "", name); sub(/^.*::/, "", name) }
+    /^Failed Checks: /   { sub(/^Failed Checks: /, ""); print "  " name ": " $0 }
+  ' "$LOG" | sort -u
+fi
+
+# A cover case that was not reached means an assumption excluded what the proof was about.
+unreached="$(awk '
+  /^Checking harness / { name = $3; sub(/\.\.\.$/, "", name); sub(/^.*::/, "", name) }
+  /cover properties satisfied/ { if ($2 != $4) print "  " name ": " $2 " of " $4 " cover cases reached" }
+' "$LOG")"
+if [[ -n "$unreached" ]]; then
+  status=1
+  echo
+  echo 'Cover cases not reached (the proof is vacuous there):'
+  echo "$unreached"
+fi
+
+if [[ $# -eq 0 ]]; then
+  expected="$(grep -c '^#\[kani::proof\]' "$PROOFS")"
+  verified="$(grep -c '^VERIFICATION:- SUCCESSFUL' "$LOG")"
+  if [[ "$verified" != "$expected" ]]; then
+    status=1
+    echo
+    echo "FAIL  $verified of $expected proofs verified"
+  fi
+fi
+
+if [[ $kani_exit -ne 0 && $status -eq 0 ]]; then
+  status=1
+  echo "FAIL  cargo kani exited $kani_exit without a failed proof (a build error?)"
+  grep -m 5 -n '^error' "$LOG"
+fi
+
+echo
+if [[ $status -eq 0 ]]; then
+  echo "PASS  verify-health (full log: $LOG)"
+else
+  echo "FAIL  verify-health (full log: $LOG)" >&2
+fi
+exit "$status"

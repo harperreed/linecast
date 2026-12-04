@@ -512,6 +512,12 @@ pub fn parse_request(body: &[u8]) -> Option<Request> {
     serde_json::from_slice(body).ok()
 }
 
+/// Kani proofs of the safe-mode promises. A child module, so they can start the supervisor in
+/// any state; no ordinary build compiles it.
+#[cfg(kani)]
+#[path = "appliance_health_proofs.rs"]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
