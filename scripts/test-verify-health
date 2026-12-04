@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ABOUTME: Shows that scripts/verify-health can fail: breaks appliance_health.rs eleven ways, one at a time.
+# ABOUTME: Shows that scripts/verify-health can fail: breaks appliance_health.rs twelve ways, one at a time.
 # ABOUTME: Run it after changing the proofs. It edits the product file in place and restores it; freeze the tree.
 set -euo pipefail
 case "${1:-}" in

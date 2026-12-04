@@ -7,7 +7,7 @@ description: Proves the reboot-loop and safe-mode promises of the appliance heal
 
 ## The promise and the harm
 
-**Promise.** Three failed boots in a row put the board in safe mode, and the board leaves safe mode only on purpose.
+**Promise.** Three failed boots in a row put the board in safe mode. The board leaves safe mode only on purpose, and a deliberate restart always leaves it.
 
 **Harm when it breaks.** A faulty image reboots forever, or safe mode ends by itself. Either way the board drops off the network, and nobody can send it an over-the-air update.
 
@@ -48,6 +48,7 @@ The proofs live in `core/src/appliance_health_proofs.rs`. The covered code is in
 | `a_failed_boot_counts_exactly_once` | Every failed boot adds exactly one to the count. The count stops at 255 and never wraps. A restart that hangs and ends in the watchdog still counts once. | `BootRecord::request_restart`, `BootRecord::encode`, `classify_boot`, `Reason::is_failure`, `ResetReason::is_fault` |
 | `failed_boots_in_a_row_reach_safe_mode` | From any record, `FAILURE_LIMIT` failed boots in a row end in safe mode. | The same functions, over three boots |
 | `safe_mode_is_left_only_on_purpose` | After a safe-mode boot, the next boot is safe mode too. The exceptions are a power loss, `SafeModeRetry` and `Planned`. Those two leave the count at `FAILURE_LIMIT - 1`. | `BootRecord::request_restart`, `Reason::leaves_safe_mode`, `classify_boot` |
+| `a_deliberate_restart_always_leaves_safe_mode` | After `SafeModeRetry` or `Planned`, the next boot is normal, whatever the count was. The operator's Resume and an update from safe mode always work. | `BootRecord::request_restart`, `Reason::leaves_safe_mode`, `classify_boot` |
 | `the_count_never_drops_between_boots` | Between boots, the count drops only by a deliberate restart out of safe mode or a power loss. | The same functions |
 | `safe_mode_feeds_until_its_retry` | In safe mode the supervisor feeds the watchdog until `SAFE_MODE_RETRY_MS`. Then it asks for `SafeModeRetry` and nothing else. It never changes the record. | `Supervisor::tick`, safe-mode branch |
 | `setup_mode_only_feeds` | Waiting for USB setup never restarts the board and never changes the record. | `Supervisor::tick`, setup branch |
@@ -95,7 +96,7 @@ If a change to the covered code is intended:
 
 1. Change the statement in `core/src/appliance_health_proofs.rs` first. For a new `Reason` or `ResetReason`, add it to `counts`, `deliberate`, `fault` or `power_lost` when it belongs there. `any_reason` and `any_reset` pick from `Reason::ALL` and `ResetReason::ALL`, so add the new value to that array too.
 2. Run `scripts/verify-health` until it passes.
-3. Run `scripts/test-verify-health`. It breaks `appliance_health.rs` eleven ways, one at a time, and demands that the named proof fails. It takes about two minutes and needs a committed `appliance_health.rs`. Each break lives in `scripts/verify_health_breaks.py` as exact text. If the script reports a stale break, update that text. If you add a proof, add a break that makes it fail.
+3. Run `scripts/test-verify-health`. It breaks `appliance_health.rs` twelve ways, one at a time, and demands that the named proof fails. It takes about two minutes and needs a committed `appliance_health.rs`. Each break lives in `scripts/verify_health_breaks.py` as exact text. If the script reports a stale break, update that text. If you add a proof, add a break that makes it fail.
 4. Update the table and the scope list in this file when they change.
 5. Move the sync commit forward. Do this only after you have read the covered functions at the new commit and confirmed that the table and `next_boot` still describe them. Replace the hash in both places in this file.
 

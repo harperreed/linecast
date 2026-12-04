@@ -52,6 +52,12 @@ BREAKS = [
         "the_count_never_drops_between_boots",
     ),
     (
+        "a deliberate restart forgives one failure instead of leaving safe mode",
+        "self.consecutive_failures = self.consecutive_failures.min(FAILURE_LIMIT - 1);",
+        "self.consecutive_failures = self.consecutive_failures.saturating_sub(1);",
+        "a_deliberate_restart_always_leaves_safe_mode",
+    ),
+    (
         "an external reset keeps the old record",
         "matches!(self, ResetReason::PowerOn | ResetReason::External)",
         "matches!(self, ResetReason::PowerOn)",

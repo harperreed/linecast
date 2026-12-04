@@ -237,6 +237,25 @@ fn safe_mode_is_left_only_on_purpose() {
     }
 }
 
+/// The operator's Resume, the retry timer and an update all get what they ask for: after a
+/// deliberate restart the next boot is normal, whatever the count was, and one failure from safe mode
+/// at most.
+#[kani::proof]
+#[kani::stub(crc32fast::hash, checksum_stand_in)]
+#[kani::unwind(17)]
+fn a_deliberate_restart_always_leaves_safe_mode() {
+    let record = any_running_record();
+    let (reason, reset) = (any_reason(), any_reset());
+    kani::assume(deliberate(reason) && !power_lost(reset));
+    let (next, mode) = next_boot(record, End::Restart(reason), reset);
+    kani::cover!(record.mode() == Mode::Safe, "the restart starts in safe mode");
+    assert!(mode == Mode::Normal);
+    assert_eq!(
+        next.consecutive_failures,
+        record.consecutive_failures.min(FAILURE_LIMIT - 1)
+    );
+}
+
 /// Between boots the count never drops, except by a deliberate restart out of safe mode or a
 /// loss of power. (Inside a boot only the supervisor lowers it: see the two proofs below.)
 #[kani::proof]
