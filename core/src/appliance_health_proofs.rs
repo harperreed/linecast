@@ -186,8 +186,14 @@ fn a_failed_boot_counts_exactly_once() {
     let (end, reset) = (any_end(), any_reset());
     kani::assume(failed(end, reset) && !power_lost(reset));
     let (next, mode) = next_boot(record, end, reset);
-    kani::cover!(matches!(end, End::Restart(_)), "a health restart fails the boot");
-    kani::cover!(matches!(end, End::Unrequested), "a fault reset fails the boot");
+    kani::cover!(
+        matches!(end, End::Restart(_)),
+        "a health restart fails the boot"
+    );
+    kani::cover!(
+        matches!(end, End::Unrequested),
+        "a fault reset fails the boot"
+    );
     assert_eq!(
         next.consecutive_failures,
         record.consecutive_failures.saturating_add(1)
@@ -248,7 +254,10 @@ fn a_deliberate_restart_always_leaves_safe_mode() {
     let (reason, reset) = (any_reason(), any_reset());
     kani::assume(deliberate(reason) && !power_lost(reset));
     let (next, mode) = next_boot(record, End::Restart(reason), reset);
-    kani::cover!(record.mode() == Mode::Safe, "the restart starts in safe mode");
+    kani::cover!(
+        record.mode() == Mode::Safe,
+        "the restart starts in safe mode"
+    );
     assert!(mode == Mode::Normal);
     assert_eq!(
         next.consecutive_failures,
