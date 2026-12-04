@@ -2,9 +2,11 @@
 # ABOUTME: Proves the safe-mode promises of core/src/appliance_health.rs with Kani, for every input.
 # ABOUTME: Run it after any change to that file; .claude/skills/verify-health/SKILL.md explains a failure.
 #
-# Usage: scripts/verify-health [harness-name]
+# Usage: scripts/verify-health [--trace] [harness-name]
 #   No argument: every proof in core/src/appliance_health_proofs.rs.
-#   One argument: only the proofs whose name contains it (a partial run; it does not qualify a change).
+#   harness-name: only the proofs whose name contains it (a partial run; it does not qualify a change).
+#   --trace harness-name: also print, for each failed assertion, the values Kani chose. They come in
+#     the order the proof asks for them with `kani::any()`, top to bottom through its helpers.
 # Exit 0: every proof holds and every cover case was reached. Exit 1: a proof failed. Exit 2: setup.
 set -uo pipefail
 
@@ -32,7 +34,15 @@ mkdir -p "$OUT/tmp" || fail_setup "cannot create $OUT/tmp"
 export TMPDIR="$PWD/$OUT/tmp"
 
 args=(kani -p esp-shazam-core -Z stubbing)
-[[ $# -ge 1 ]] && args+=(--harness "$1")
+trace=0
+if [[ "${1:-}" == --trace ]]; then
+  [[ $# -eq 2 ]] || fail_setup '--trace needs one harness name'
+  trace=1
+  args+=(-Z concrete-playback --concrete-playback=print)
+  shift
+fi
+[[ $# -le 1 ]] || fail_setup 'too many arguments (usage is at the top of this script)'
+[[ $# -eq 1 ]] && args+=(--harness "$1")
 cargo "${args[@]}" > "$LOG" 2>&1
 kani_exit=$?
 
@@ -51,6 +61,18 @@ if grep -q '^VERIFICATION:- FAILED' "$LOG"; then
     /^Checking harness / { name = $3; sub(/\.\.\.$/, "", name); sub(/^.*::/, "", name) }
     /^Failed Checks: /   { sub(/^Failed Checks: /, ""); print "  " name ": " $0 }
   ' "$LOG" | sort -u
+fi
+
+if [[ $trace -eq 1 ]]; then
+  echo
+  echo 'Values Kani chose for each failed assertion, in the order the proof asks for them:'
+  awk '
+    /Check for `assertion`/ { show = 1 }
+    show && /^\/\/\/ # Warning/ { skip = 1 }
+    show && /concrete_vals/ { skip = 0; next }
+    show && /^    \];/ { show = 0; print ""; next }
+    show && !skip { print "  " $0 }
+  ' "$LOG"
 fi
 
 # A cover case that was not reached means an assumption excluded what the proof was about.
