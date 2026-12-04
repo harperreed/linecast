@@ -15,6 +15,8 @@ ripgrep = "15.1.0" # scripts/check-stream-replay, scripts/fuzz-host and scripts/
 "conda:sox" = "14.4.2"
 "cargo:cargo-llvm-cov" = "0.9.1"
 "cargo:cargo-mutants" = "27.1.0"
+# Kani, the model checker scripts/verify-health runs. `mise run kani-toolchain` fetches its CBMC bundle.
+"cargo:kani-verifier" = "0.68.0"
 node = "26.10.0" # built-in test runner for the self-contained web page
 cmake = "3.30.2" # the versions ESP-IDF v5.5.5's tools.json pins
 ninja = "1.12.1"
@@ -29,3 +31,7 @@ ninja = "1.12.1"
 description = "Install the Xtensa Rust toolchain 'esp' (plus LLVM) that the firmware builds with"
 # 1.98.1.0 is the newest esp-rs toolchain released before esp-idf-sys 0.38.1.
 run = "espup install --targets esp32 --std --toolchain-version 1.98.1.0"
+
+[tasks.kani-toolchain]
+description = "Download Kani's CBMC bundle and the nightly toolchain it pins (into ~/.kani and rustup)"
+run = "cargo kani setup"

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# ABOUTME: Shows that scripts/verify-health can fail: breaks appliance_health.rs twelve ways, one at a time.
+# ABOUTME: Run it after changing the proofs. It edits the product file in place and restores it; freeze the tree.
+set -euo pipefail
+case "${1:-}" in
+    --help) echo 'Usage: scripts/test-verify-health (no arguments). Takes about two minutes. Needs a clean core/src/appliance_health.rs.'; exit 0 ;;
+    '') ;;
+    *) echo 'FAIL unknown argument (see scripts/test-verify-health --help)' >&2; exit 2 ;;
+esac
+cd "$(dirname "$0")/.."
+if ! git diff --quiet -- core/src/appliance_health.rs; then
+    echo 'FAIL core/src/appliance_health.rs has uncommitted changes; commit them first, so a crash cannot lose them' >&2
+    exit 2
+fi
+exec uv run --quiet --project "$PWD" --locked python3 scripts/verify_health_breaks.py

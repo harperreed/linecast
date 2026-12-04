@@ -1600,3 +1600,12 @@ Read from source and built; no board has run it (`docs/usb-setup.md`).
 - **`esp-shazam.local` is gone.** The product is Linecast (2026-11-30) and the name is `linecast-<station MAC>`; boards updated from earlier firmware change name on that update. The repository, crates and ELF keep `esp-shazam`. Scripts that default
   to the old name need HOST. A USB scan takes the radio off its channel for about 2.4 s, and a
   browser setup dialog scans every few seconds: expect stream gaps while one is open.
+
+## The safe-mode promises are proved with Kani — 2026-12-03
+
+`scripts/verify-health` proves, for every input, that failed boots end in safe mode and that safe
+mode is left only on purpose (`.claude/skills/verify-health/SKILL.md`). Run it after any change to
+`core/src/appliance_health.rs`; `scripts/check` does not. The proofs name the counted reasons and
+fault resets themselves, so a new `Reason` or a changed `is_failure` fails a proof until its
+statement changes too. Kani cannot run `crc32fast`'s SIMD code: the proofs stub the checksum and
+need `-Z stubbing`, so run them through the script, not with a bare `cargo kani`.
