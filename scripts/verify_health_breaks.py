@@ -84,10 +84,10 @@ BREAKS = [
 ]
 
 
-def verify(proof):
-    """Runs one proof; returns (exit code, the script's summary)."""
+def verify(proof=None):
+    """Runs one proof, or all of them; returns (exit code, the script's summary)."""
     done = subprocess.run(
-        [str(REPO / "scripts/verify-health"), proof],
+        [str(REPO / "scripts/verify-health")] + ([proof] if proof else []),
         capture_output=True,
         text=True,
         cwd=REPO,
@@ -122,7 +122,7 @@ def main():
             if name not in proofs:
                 print(f"FAIL  no break shows that {name} can fail")
                 problems += 1
-    code, summary = verify("")
+    code, summary = verify()
     if code != 0:
         print("FAIL  the restored file does not verify")
         print(summary)
