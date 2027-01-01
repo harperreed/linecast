@@ -48,10 +48,9 @@ impl EncoderHealth {
         }
         if let Some((requested_us, at_request)) = self.recovery {
             if let Some(o) = observation {
-                let publication = o.output_sequence > 0
-                    && ((o.output_epoch == at_request.output_epoch
-                        && o.output_sequence > at_request.output_sequence)
-                        || o.output_epoch > at_request.output_epoch);
+                // Recovery requires a post-reset ring epoch; an in-flight pre-reset frame in the
+                // old epoch must not satisfy recovery if the encoder hangs after resetting.
+                let publication = o.output_sequence > 0 && o.output_epoch > at_request.output_epoch;
                 if o.reset_ack > at_request.reset_ack
                     && publication
                     && o.output_published_us >= requested_us
@@ -296,11 +295,23 @@ mod tests {
     fn publication_within_grace_rescues_delayed_observation() {
         let mut h = EncoderHealth::new();
         request(&mut h);
-        let mut o = input(4, 2);
+        let mut o = input(4, 1);
         o.reset_ack = 1;
+        o.output_epoch = 2;
         o.output_published_us = 4_000_000;
         assert_eq!(h.observe(5_000_000, Some(o)), Action::None);
         assert!(h.is_healthy());
+    }
+    #[test]
+    fn pre_reset_epoch_frame_cannot_satisfy_recovery() {
+        let mut h = EncoderHealth::new();
+        request(&mut h);
+        let mut o = input(4, 2);
+        o.reset_ack = 1;
+        o.output_published_us = 3_000_000;
+        assert_eq!(h.observe(3_000_000, Some(o)), Action::None);
+        assert!(!h.is_healthy());
+        assert_eq!(h.observe(4_000_000, Some(o)), Action::Terminal);
     }
     #[test]
     fn wrapping_counts_do_not_reuse_progress_identity() {

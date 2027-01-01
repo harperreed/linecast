@@ -111,17 +111,40 @@ impl CaptureBuffer {
         self.sequence = sequence;
         self.era = era;
         self.accepted = accepted;
-        for &sample in &samples[..whole] {
+        let block_samples = self.samples.len();
+        let max_retained = (self.ring.capacity() / self.ring.block_frames()) as u32;
+        let mut pos = 0;
+        while pos < whole {
+            // Fast path: full DMA blocks with no staged prefix commit directly without a staging copy.
+            if self.staged == 0 && whole - pos >= block_samples {
+                let (sequence, era) = self.next_identity()?;
+                self.head += self.ring.block_frames() as u64;
+                self.retained = (self.retained + 1).min(max_retained);
+                self.ring.commit(
+                    (sequence, era),
+                    (self.head, self.generation),
+                    self.retained,
+                    Some(&samples[pos..pos + block_samples]),
+                    Some(accepted_at_us),
+                    &mut commit_clock,
+                );
+                self.sequence = sequence;
+                self.era = era;
+                pos += block_samples;
+                continue;
+            }
             if self.staged == 0 {
                 self.staged_since = Some(accepted_at_us);
             }
-            self.samples[self.staged] = sample;
-            self.staged += 1;
-            if self.staged == self.samples.len() {
+            let take = (block_samples - self.staged).min(whole - pos);
+            self.samples[self.staged..self.staged + take]
+                .copy_from_slice(&samples[pos..pos + take]);
+            self.staged += take;
+            pos += take;
+            if self.staged == block_samples {
                 let (sequence, era) = self.next_identity()?;
                 self.head += self.ring.block_frames() as u64;
-                self.retained = (self.retained + 1)
-                    .min((self.ring.capacity() / self.ring.block_frames()) as u32);
+                self.retained = (self.retained + 1).min(max_retained);
                 self.ring.commit(
                     (sequence, era),
                     (self.head, self.generation),

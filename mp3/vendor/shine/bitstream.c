@@ -61,11 +61,14 @@ void shine_putbits(bitstream_t *bs, unsigned int val, unsigned int N) {
 
     N -= bs->cache_bits;
     bs->cache |= val >> N;
+    {
 #ifdef SHINE_BIG_ENDIAN
-    *(unsigned int *)(bs->data + bs->data_position) = bs->cache;
+      unsigned int word = bs->cache;
 #else
-    *(unsigned int *)(bs->data + bs->data_position) = SWAB32(bs->cache);
+      unsigned int word = SWAB32(bs->cache);
 #endif
+      memcpy(bs->data + bs->data_position, &word, sizeof(word));
+    }
     bs->data_position += sizeof(unsigned int);
     bs->cache_bits = 32 - N;
     if (N != 0)

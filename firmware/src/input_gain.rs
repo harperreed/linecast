@@ -1,9 +1,9 @@
 // ABOUTME: The line input's gain at runtime: loads the persisted dB from NVS, owns the codec's I2C bus after boot,
 // ABOUTME: writes the PGA register with read-back on change, and publishes the live register for /api/metrics.
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use esp_idf_svc::hal::i2c::I2cDriver;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_shazam_core::input_gain::InputGain;
@@ -35,7 +35,12 @@ pub fn load(
     fallback_register: u8,
 ) -> Result<(EspNvs<NvsDefault>, InputGain)> {
     let nvs = EspNvs::new(partition, NAMESPACE, true).context("input gain NVS namespace")?;
-    let fallback = InputGain::from_register(fallback_register).unwrap_or(InputGain::ZERO);
+    let fallback = InputGain::from_register(fallback_register).unwrap_or_else(|| {
+        log::warn!(
+            "input gain: configured register 0x{fallback_register:02x} is not a valid step; using 0 dB"
+        );
+        InputGain::ZERO
+    });
     let gain = match nvs.get_u8(KEY) {
         Ok(Some(db)) => InputGain::from_db(db).unwrap_or_else(|error| {
             log::warn!(
@@ -56,9 +61,15 @@ pub fn load(
     Ok((nvs, gain))
 }
 
+struct GainHardware {
+    i2c: I2cDriver<'static>,
+    nvs: EspNvs<NvsDefault>,
+}
+
 pub struct Handle {
-    i2c: Mutex<I2cDriver<'static>>,
-    nvs: Mutex<EspNvs<NvsDefault>>,
+    // One mutex serializes codec write + LIVE_REGISTER + NVS persist so concurrent applies cannot
+    // interleave and leave live hardware gain and NVS out of sync.
+    hw: Mutex<GainHardware>,
 }
 
 impl Handle {
@@ -66,8 +77,7 @@ impl Handle {
     pub fn new(i2c: I2cDriver<'static>, nvs: EspNvs<NvsDefault>, gain: InputGain) -> Self {
         LIVE_REGISTER.store(gain.register(), Ordering::Relaxed);
         Handle {
-            i2c: Mutex::new(i2c),
-            nvs: Mutex::new(nvs),
+            hw: Mutex::new(GainHardware { i2c, nvs }),
         }
     }
 
@@ -78,13 +88,25 @@ impl Handle {
 
     /// Writes the codec first and persists only a value the codec read back; a failed write leaves the old gain.
     pub fn apply(&self, gain: InputGain) -> Result<(), ApplyError> {
-        let mut i2c = self.i2c.try_lock().map_err(|_| ApplyError::Busy)?;
-        crate::codec::set_pga_gain(&mut i2c, gain.register()).map_err(ApplyError::Codec)?;
+        let mut hw = match self.hw.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(ApplyError::Busy),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(ApplyError::Codec(anyhow!("input gain state poisoned")))
+            }
+        };
+        let previous = LIVE_REGISTER.load(Ordering::Relaxed);
+        if let Err(error) = crate::codec::set_pga_gain(&mut hw.i2c, gain.register()) {
+            // If the write took effect before readback failed, best-effort restore the previous gain.
+            if let Err(rollback) = crate::codec::set_pga_gain(&mut hw.i2c, previous) {
+                log::warn!(
+                    "input gain: rollback to 0x{previous:02x} failed after codec error: {rollback:#}"
+                );
+            }
+            return Err(ApplyError::Codec(error));
+        }
         LIVE_REGISTER.store(gain.register(), Ordering::Relaxed);
-        drop(i2c);
-        self.nvs
-            .lock()
-            .unwrap()
+        hw.nvs
             .set_u8(KEY, gain.db())
             .map_err(|source| ApplyError::Persist {
                 applied: gain,

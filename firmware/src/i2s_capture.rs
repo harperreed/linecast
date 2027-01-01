@@ -169,16 +169,23 @@ impl<'d> CaptureRx<'d> {
     }
 
     pub fn restart(&mut self) -> Result<(), EspError> {
+        self.restart_with_overflow_baseline().map(|_| ())
+    }
+
+    /// Disables and re-enables I2S, returning `queue_overflows` sampled while the channel is
+    /// disabled so no ISR can race between sampling the baseline and flushing the RX queue.
+    pub fn restart_with_overflow_baseline(&mut self) -> Result<u32, EspError> {
         // Only this owner operates the channel. A failed enable leaves it disabled for retry.
         unsafe {
             if self.running {
                 esp!(sys::i2s_channel_disable(self.handle))?;
                 self.running = false;
             }
+            let overflow_baseline = counters().queue_overflows;
             esp!(sys::i2s_channel_enable(self.handle))?;
+            self.running = true;
+            Ok(overflow_baseline)
         }
-        self.running = true;
-        Ok(())
     }
 }
 
