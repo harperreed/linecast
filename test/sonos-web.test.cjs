@@ -426,3 +426,32 @@ test('the system page refresh works in safe mode, where only health and updates 
   assert.equal(p.get('system-status').textContent, 'board unreachable, retrying…');
   assert.equal(p.get('system-mode').textContent, 'normal');
 });
+
+test('system page skips /api/sonos and skips 404 endpoints in safe mode, and flags degraded subsystems', async () => {
+  const seen = [];
+  const p = page('system');
+  p.sandbox.fetch = async (url) => {
+    seen.push(url);
+    if (url === '/api/health') return { ok: true, json: async () => health({ mode: 'safe', consecutive_failures: 3 }) };
+    if (url === '/api/ota') return { ok: true, json: async () => ({ running: 'ota_0', running_state: 'valid', validated: true, enabled: true, setting: 'on', update_slot: 'ota_1', update_slot_bytes: 2031616 }) };
+    return { ok: false, json: async () => ({}) };
+  };
+  await p.sandbox.refreshSystem();
+  assert.deepEqual(seen, ['/api/health', '/api/ota']);
+  p.sandbox.renderHealth(health({ capture: 'stalled' }));
+  assert.equal(p.get('system-sign-word').textContent, 'Degraded');
+  assert.match(p.get('system-sign').className, /fault/);
+  p.sandbox.renderSystem({ encoder: { kind: 'failure', reason: 'overrun' } }, null, null);
+  assert.equal(p.get('system-encoder').textContent, 'failure: overrun');
+});
+
+test('playback page hides the whole song section when Shazam is off and handles HTTP errors', async () => {
+  const p = page();
+  const state = { state: 'quiet', shazam_enabled: false, level_dbfs: -23.4, audio_present: true, rate_limited_until: null, now: null, history: [] };
+  p.sandbox.fetch = async () => ({ ok: true, json: async () => state });
+  await p.sandbox.refresh();
+  assert.equal(p.get('song-section').hidden, true);
+  p.sandbox.fetch = async () => ({ ok: false, json: async () => ({ error: 'boom' }) });
+  await p.sandbox.refresh();
+  assert.equal(p.get('sign-word').textContent, 'No answer');
+});

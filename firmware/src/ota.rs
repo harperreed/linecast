@@ -165,16 +165,17 @@ pub fn mark_valid_when_healthy(network: Network) {
         }
     }
     let spawned = HEALTH_THREAD.spawn(move || {
-        let mut up_since: Option<Instant> = None;
+        let mut up_since: Option<(u32, Instant)> = None;
         loop {
             std::thread::sleep(Duration::from_secs(5));
-            let connected = network.snapshot().address.is_some();
-            up_since = match (connected, up_since) {
+            let snapshot = network.snapshot();
+            let healthy = snapshot.address.is_some() && crate::health::is_healthy_for_ota();
+            up_since = match (healthy, up_since) {
                 (false, _) => None,
-                (true, None) => Some(Instant::now()),
-                (true, since) => since,
+                (true, Some((gen, since))) if gen == snapshot.generation => Some((gen, since)),
+                (true, _) => Some((snapshot.generation, Instant::now())),
             };
-            if up_since.is_some_and(|since| since.elapsed() >= HEALTHY_AFTER) {
+            if up_since.is_some_and(|(_, since)| since.elapsed() >= HEALTHY_AFTER) {
                 // A failed mark is not success: keep ticking so the next tick retries, and keep
                 // warning, since a mark that never lands means a rollback. Waiting on the handle is
                 // fine here: an upload in progress finishes first, then this slot is marked.
@@ -278,7 +279,9 @@ fn stream(
         Ok(())
     })();
     if let Err(error) = written {
-        let _ = update.abort();
+        if let Err(abort_err) = update.abort() {
+            log::warn!("ota: abort after upload error failed: {abort_err}");
+        }
         return Err(error);
     }
     update.complete().context("finish update")?;

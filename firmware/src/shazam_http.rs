@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use esp_idf_svc::http::client::{Configuration, EspHttpConnection};
+use esp_idf_svc::http::client::{Configuration, EspHttpConnection, FollowRedirectsPolicy};
 use esp_idf_svc::http::Method;
 use esp_shazam_core::policy::Outcome;
 use esp_shazam_core::shazam::{parse_response, Request};
@@ -43,6 +43,7 @@ fn post(request: &Request) -> Result<(u16, Vec<u8>)> {
         timeout: Some(Duration::from_secs(20)),
         buffer_size: Some(4096),
         buffer_size_tx: Some(1024), // the request line carries a ~250-byte URL
+        follow_redirects_policy: FollowRedirectsPolicy::FollowNone,
         ..Default::default()
     })?;
     let length = request.body.len().to_string();
@@ -61,7 +62,8 @@ fn post(request: &Request) -> Result<(u16, Vec<u8>)> {
         // The status alone starts the 300 s pause; a failed body read must not turn it into Failed.
         return Ok((status, Vec::new()));
     }
-    let mut body = Vec::new();
+    // Pre-size above CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL (8191 B) so response growth stays in PSRAM.
+    let mut body = Vec::with_capacity(8192);
     let mut buf = [0u8; 1024];
     loop {
         let n = conn.read(&mut buf)?;
