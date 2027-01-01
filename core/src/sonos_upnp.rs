@@ -6,11 +6,12 @@ use crate::{
 };
 use quick_xml::{events::Event, name::ResolveResult, NsReader};
 use std::{
-    io::{self, Read},
+    io::{self, BufReader, Read},
     net::{SocketAddr, TcpStream},
     time::Instant,
 };
-const CAP: usize = 32768;
+// Sized for medium-to-large Sonos households (12-20+ speakers/satellites in GetZoneGroupState).
+const CAP: usize = 65536;
 const AV: &str = "urn:schemas-upnp-org:service:AVTransport:1";
 const TOPO: &str = "urn:schemas-upnp-org:service:ZoneGroupTopology:1";
 const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -71,7 +72,7 @@ fn xml(bytes: &[u8]) -> io::Result<Vec<Node>> {
     let mut storage = 0;
     loop {
         tokens += 1;
-        if tokens > 4096 {
+        if tokens > 12288 {
             return Err(invalid());
         }
         let (ns, event) = r.read_resolved_event().map_err(|_| invalid())?;
@@ -235,7 +236,9 @@ fn request(
     DeadlineWriter::new(&socket)
         .write_all_before(req.as_bytes(), deadline)
         .map_err(|error| context("send", error))?;
-    response(DeadlineReader::new(&socket, deadline)).map_err(|error| context("response", error))
+    // Buffer reads so response headers and chunk lines do not issue 1-byte setsockopt+recv calls.
+    response(BufReader::new(DeadlineReader::new(&socket, deadline)))
+        .map_err(|error| context("response", error))
 }
 fn response(mut reader: impl Read) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
@@ -348,7 +351,7 @@ impl Client {
         let (av, topology) = c.description(deadline)?;
         c.av = av;
         c.topology = topology;
-        c.verify(deadline)?;
+        c.verify_topology(deadline, &mut || Ok(()))?;
         Ok(c)
     }
     fn description(&self, deadline: Instant) -> io::Result<(String, String)> {
@@ -457,6 +460,13 @@ impl Client {
         if av != self.av || topology != self.topology {
             return Err(invalid());
         }
+        self.verify_topology(deadline, validate)
+    }
+    fn verify_topology(
+        &self,
+        deadline: Instant,
+        validate: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         let outer = checked_io(validate, || {
             self.soap(TOPO, &self.topology, "GetZoneGroupState", "", deadline)
         })?;

@@ -514,13 +514,13 @@ fn answer(
         refuse(sock, &peer, &request_line, Status::ServiceUnavailable);
         return;
     }
-    let (route, lease) = runtime.admit(&request);
-    let (format, preset) = match route {
+    match runtime.route(&request) {
         // Before any slot, reservation or buffer: a HEAD describes the stream and leaves.
         Route::Head(format) => {
             let head = format.response_head();
+            let logged = sanitize_request_line(&request_line);
             log::info!(
-                "stream: {peer} {request_line:?}: {}",
+                "stream: {peer} {logged:?}: {}",
                 head.lines().next().unwrap_or_default()
             );
             if let Err(e) = crate::stream_admission::answer_head(&sock, format, HEAD_TIMEOUT) {
@@ -537,25 +537,10 @@ fn answer(
             );
             return;
         }
-        Route::Stream(format) => (format, None),
-        Route::Buffered(preset) => (
-            lease
-                .as_ref()
-                .expect("compressed lease")
-                .epoch
-                .format
-                .format(),
-            Some(preset),
-        ),
-    };
-    // Reject unsupported close configuration before taking a slot or allocating audio.
-    if let Err(error) = socket_close::configure(&sock) {
-        log::warn!("stream: {peer}: close policy unavailable ({error})");
-        refuse(sock, &peer, &request_line, Status::ServiceUnavailable);
-        return;
+        Route::Stream(_) | Route::Buffered(_) => {}
     }
     // Reconnect waits at most 12 seconds for the prior owner's checked close.
-    // The two admission workers may each spend this finite budget on replacement.
+    // Neither SO_LINGER nor a Runtime Lease is held during this wait or across refusals.
     let deadline = Instant::now() + Duration::from_secs(12);
     let slot = if let Some(intent) = request.sonos_intent {
         loop {
@@ -589,12 +574,49 @@ fn answer(
     } else {
         Slot::take(listeners, MAX_LISTENERS)
     };
+    if !network.is_current(network_lease) {
+        return;
+    }
     match slot {
         Some(slot) => {
+            // Configure bounded close policy only on admitted listener sockets handled by CloseReaper.
+            if let Err(error) = socket_close::configure(&sock) {
+                drop(slot);
+                log::warn!("stream: {peer}: close policy unavailable ({error})");
+                refuse(sock, &peer, &request_line, Status::ServiceUnavailable);
+                return;
+            }
+            let (route, lease) = runtime.admit(&request);
             let connection = ListenerConnection {
                 resources: Some(ConnectionResources::new(sock, slot, lease)),
                 peer: peer_address,
                 reaper: reaper.clone(),
+            };
+            let (format, preset) = match route {
+                Route::Stream(format) => (format, None),
+                Route::Buffered(preset) => (
+                    connection
+                        .resources
+                        .as_ref()
+                        .expect("listener owns resources")
+                        .lease
+                        .as_ref()
+                        .expect("compressed lease")
+                        .epoch
+                        .format
+                        .format(),
+                    Some(preset),
+                ),
+                Route::Head(_) | Route::Refuse(_) => {
+                    let status = match route {
+                        Route::Refuse(status) => {
+                            stream_http::reservation_refusal(status, request.sonos_intent.is_some())
+                        }
+                        _ => Status::ServiceUnavailable,
+                    };
+                    send_refusal(connection.socket(), &peer, &request_line, status);
+                    return;
+                }
             };
             // Required frame storage is admitted before dispatching or sending HTTP 200.
             // A failed allocation cannot fall back to memory needed by DMA or stacks.
@@ -646,6 +668,24 @@ fn answer(
     }
 }
 
+/// Bounds and sanitizes an untrusted request line before logging to the 115200-baud UART.
+fn sanitize_request_line(line: &str) -> String {
+    const MAX_LOG_CHARS: usize = 128;
+    let mut out = String::with_capacity(line.len().min(MAX_LOG_CHARS + 3));
+    for (i, ch) in line.chars().enumerate() {
+        if i == MAX_LOG_CHARS {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else {
+            out.push('?');
+        }
+    }
+    out
+}
+
 /// Sends `status`'s complete response, then closes the connection.
 fn refuse(sock: TcpStream, peer: &str, request_line: &str, status: Status) {
     send_refusal(&sock, peer, request_line, status);
@@ -653,9 +693,15 @@ fn refuse(sock: TcpStream, peer: &str, request_line: &str, status: Status) {
 
 /// Sends a refusal while the caller retains socket ownership and its close policy.
 fn send_refusal(sock: &TcpStream, peer: &str, request_line: &str, status: Status) {
-    let response = status.response();
+    // RFC 9110 §9.3.2: HEAD responses carry headers and Content-Length without a body.
+    let response = if request_line.starts_with("HEAD ") {
+        status.head_response()
+    } else {
+        status.response()
+    };
     let status_line = response.lines().next().unwrap_or_default();
-    log::info!("stream: {peer} {request_line:?}: {status_line}");
+    let logged = sanitize_request_line(request_line);
+    log::info!("stream: {peer} {logged:?}: {status_line}");
     // A client that never reads can't hold the accept thread for long.
     let sent = stream_http::write_response(sock, response.as_bytes(), HEAD_TIMEOUT);
     if let Err(e) = sent {
@@ -852,9 +898,29 @@ fn stream_wav(
                 Ok(deadline) => deadline,
                 Err(_) => return End::MediaAge,
             };
-            writer.write_all_before(&bytes, socket_deadline(Duration::from_micros(deadline)))
+            let started = Instant::now();
+            let timing = listener_telemetry::WriteTiming::new(
+                write_started_us,
+                deadline,
+                write_limit.as_millis() as u64,
+            );
+            let result = writer.write_all_before_unless(
+                &bytes,
+                socket_deadline(Duration::from_micros(deadline)),
+                || guard.departed().is_some(),
+            );
+            listener_telemetry::report_timeout(
+                &EVENTS,
+                peer,
+                &result,
+                started.elapsed().as_millis() as u64,
+                timing,
+                bytes.len(),
+                event_us,
+            );
+            result
         } else {
-            write_frame(&mut writer, &bytes, write_limit, peer)
+            write_frame(&mut writer, &bytes, write_limit, peer, guard)
         };
         if let (Some(owner), Some(oldest)) = (&observation, oldest) {
             owner.finish(
@@ -903,10 +969,12 @@ fn write_frame(
     bytes: &[u8],
     limit: Duration,
     peer: Option<SocketAddr>,
+    guard: &DepartureGuard<'_>,
 ) -> io::Result<()> {
     let started = Instant::now();
     let timing = listener_telemetry::WriteTiming::for_instant_limit(limit);
-    let result = writer.write_all_before(bytes, started + limit);
+    let result =
+        writer.write_all_before_unless(bytes, started + limit, || guard.departed().is_some());
     listener_telemetry::report_timeout(
         &EVENTS,
         peer,
@@ -1079,6 +1147,7 @@ fn encode(
             }
             EncoderStep::Spin => std::hint::spin_loop(),
             EncoderStep::Stopped(error) => {
+                runtime.health.mark_terminal();
                 metrics.failure(&encoder_telemetry::EVENTS, event_us(), &error);
                 return;
             }
@@ -1165,10 +1234,11 @@ impl ListenerMetrics {
 
     fn departure(&self) -> Departure {
         let (now, runtime) = owner_snapshot();
+        let elapsed_us = now.saturating_sub(self.since_us);
         Departure {
-            elapsed_us: now - self.since_us,
+            elapsed_us,
             task_runtime_us: runtime.wrapping_sub(self.runtime_us),
-            runtime_valid: now <= u64::from(u32::MAX),
+            runtime_valid: elapsed_us <= u64::from(u32::MAX),
             frames_sent: self.frames_sent,
             bytes_sent: self.bytes_sent,
             frame_write_wall_total_us: self.frame_write_wall_total_us,
@@ -1208,6 +1278,7 @@ fn stream_compressed(
     let mut writer = DeadlineWriter::new(sock);
     let mut payload_started = None;
     let observation = crate::listener_observation::REGISTRY.register(event_us());
+    let mut header_write_started = false;
     let end = loop {
         let action = listener.step_guarded(
             epoch,
@@ -1225,6 +1296,9 @@ fn stream_compressed(
             }
             ListenerStep::End(end) => break end,
             ListenerStep::Write { deadline, header } => {
+                if header {
+                    header_write_started = true;
+                }
                 let started = Instant::now();
                 #[cfg(feature = "listener-frame-state")]
                 if !header {
@@ -1243,8 +1317,11 @@ fn stream_compressed(
                 if let (Some(owner), Some(oldest)) = (&observation, oldest_us) {
                     owner.begin(write_started_us, oldest, skips);
                 }
-                let result =
-                    writer.write_all_before(listener.write_bytes(bytes), socket_deadline(deadline));
+                let result = writer.write_all_before_unless(
+                    listener.write_bytes(bytes),
+                    socket_deadline(deadline),
+                    || guard.departed().is_some() || epoch.retired(),
+                );
                 if let (Some(owner), Some(oldest)) = (&observation, oldest_us) {
                     owner.finish(event_us(), write_started_us, oldest, result.is_ok(), skips);
                 }
@@ -1293,6 +1370,18 @@ fn stream_compressed(
             HEAD_TIMEOUT,
             &Status::ServiceUnavailable.response(),
             event_us,
+        );
+    } else if !header_write_started
+        && matches!(
+            end,
+            End::CaptureStalled | End::EncoderUnhealthy | End::Retired
+        )
+        && guard.network.is_current(guard.lease)
+    {
+        let _ = stream_http::write_response(
+            sock,
+            Status::ServiceUnavailable.response().as_bytes(),
+            HEAD_TIMEOUT,
         );
     }
     metrics.frame_read_wait_wall_total_us += listener.read_wait.as_micros() as u64;

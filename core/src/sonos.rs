@@ -120,12 +120,16 @@ pub fn parse_advertisement(packet: &[u8], peer: Ipv4Addr) -> Result<Option<Disco
     let mut group = None;
     let mut name = None;
     for field in fields {
-        let (k, v) = field.trim().split_once('=').ok_or(Error::Malformed)?;
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        let (k, v) = field.split_once('=').ok_or(Error::Malformed)?;
         let slot = match k.trim() {
             "gc" => &mut leader,
             "gid" => &mut group,
             "gname" => &mut name,
-            _ => return Err(Error::Malformed),
+            _ => continue,
         };
         if slot.replace(v.trim()).is_some() {
             return Err(Error::Malformed);

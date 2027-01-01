@@ -115,22 +115,52 @@ impl<'a> DeadlineWriter<'a> {
     /// its blocking mode temporarily changes, because macOS send ignores MSG_DONTWAIT.
     /// Past the deadline it fails with `TimedOut`, and part of `buf` may have been sent.
     pub fn write_all_before(&mut self, buf: &[u8], deadline: Instant) -> io::Result<()> {
+        self.write_all_before_unless(buf, deadline, || false)
+    }
+
+    /// Like `write_all_before`, but slices long readiness waits so `cancelled()` can abort a
+    /// stalled write promptly (e.g., on slot revocation, epoch retirement or network change).
+    pub fn write_all_before_unless(
+        &mut self,
+        buf: &[u8],
+        deadline: Instant,
+        cancelled: impl FnMut() -> bool,
+    ) -> io::Result<()> {
         let mut mode = SocketMode::nonblocking(self.sock)?;
-        let result = self.write_nonblocking(buf, deadline);
+        let result = self.write_nonblocking(buf, deadline, cancelled);
         mode.restore()?;
         result
     }
 
-    fn write_nonblocking(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    fn write_nonblocking(
+        &mut self,
+        bytes: &[u8],
+        deadline: Instant,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> io::Result<()> {
         use crate::stream_write::{Action, WriteProgress};
+        // 200 ms >= 20 FreeRTOS ticks: responsive eviction without sub-tick busy-wait or hot-path cost.
+        const MAX_POLL_SLICE_MS: i32 = 200;
+        const SPURIOUS_READY_BACKOFF_THRESHOLD: u8 = 2;
+        const SPURIOUS_READY_BACKOFF: Duration = Duration::from_millis(10);
+
         let origin = Instant::now();
         let mut progress =
             WriteProgress::new(bytes.len(), deadline.saturating_duration_since(origin));
+        let mut consecutive_spurious_ready: u8 = 0;
         loop {
             let offset = match progress.next(origin.elapsed())? {
                 Action::Complete => return Ok(()),
                 Action::Poll { timeout_ms } => {
-                    let result = self.poll_writable(timeout_ms);
+                    if cancelled() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "write cancelled",
+                        ));
+                    }
+                    let sliced = timeout_ms > MAX_POLL_SLICE_MS;
+                    let slice_ms = timeout_ms.min(MAX_POLL_SLICE_MS);
+                    let result = self.poll_writable(slice_ms, deadline, sliced);
                     progress.polled(result)?;
                     continue;
                 }
@@ -164,9 +194,11 @@ impl<'a> DeadlineWriter<'a> {
             if elapsed > 10_000 {
                 metrics.send_over_10ms = metrics.send_over_10ms.saturating_add(1);
             }
+            let mut backoff_spurious = false;
             match sent {
                 0 => metrics.send_errors = metrics.send_errors.saturating_add(1),
                 n if n > 0 => {
+                    consecutive_spurious_ready = 0;
                     metrics.accepted_bytes = metrics.accepted_bytes.saturating_add(n as u64);
                     if (n as usize) < buf.len() {
                         metrics.short_sends = metrics.short_sends.saturating_add(1);
@@ -181,6 +213,10 @@ impl<'a> DeadlineWriter<'a> {
                         if after_ready.is_some() {
                             metrics.ready_then_would_block =
                                 metrics.ready_then_would_block.saturating_add(1);
+                            consecutive_spurious_ready =
+                                consecutive_spurious_ready.saturating_add(1);
+                            backoff_spurious =
+                                consecutive_spurious_ready >= SPURIOUS_READY_BACKOFF_THRESHOLD;
                         }
                     }
                     _ => metrics.send_errors = metrics.send_errors.saturating_add(1),
@@ -190,10 +226,22 @@ impl<'a> DeadlineWriter<'a> {
                 Some(error) => Err(error),
                 None => Ok(sent as usize),
             })?;
+            if backoff_spurious {
+                if cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "write cancelled",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining >= SPURIOUS_READY_BACKOFF {
+                    std::thread::sleep(SPURIOUS_READY_BACKOFF);
+                }
+            }
         }
     }
 
-    fn poll_writable(&mut self, timeout: i32) -> io::Result<bool> {
+    fn poll_writable(&mut self, timeout: i32, deadline: Instant, sliced: bool) -> io::Result<bool> {
         let mut fd = libc::pollfd {
             fd: self.sock.as_raw_fd(),
             events: libc::POLLOUT,
@@ -230,7 +278,7 @@ impl<'a> DeadlineWriter<'a> {
             }
             metrics.poll_interrupted = metrics.poll_interrupted.saturating_add(1);
             return Err(error);
-        } else {
+        } else if !sliced || finished >= deadline {
             metrics.poll_timeouts = metrics.poll_timeouts.saturating_add(1);
         }
         Ok(false)
@@ -512,6 +560,15 @@ impl Status {
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    /// Same headers and Content-Length as `response()`, without the body (RFC 9110 §9.3.2).
+    pub fn head_response(self) -> String {
+        let full = self.response();
+        match full.find("\r\n\r\n") {
+            Some(end) => full[..end + 4].to_owned(),
+            None => full,
+        }
     }
 }
 
@@ -1362,5 +1419,48 @@ mod tests {
         let response = Status::NotFound.response();
         assert!(response.contains("/stream.flac"), "{response}");
         assert!(response.contains("/stream.wav"), "{response}");
+    }
+
+    #[test]
+    fn head_response_keeps_headers_without_body() {
+        for status in [
+            Status::BadRequest,
+            Status::NotFound,
+            Status::MethodNotAllowed,
+            Status::ServiceUnavailable,
+        ] {
+            let full = status.response();
+            let head = status.head_response();
+            assert!(head.ends_with("\r\n\r\n"), "{status:?}: {head:?}");
+            assert!(full.starts_with(&head), "{status:?}");
+            assert!(full.len() > head.len(), "{status:?} full has body");
+        }
+    }
+
+    #[test]
+    fn write_all_before_unless_cancels_stalled_write_promptly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let (server, _client) = small_buffered_pair();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            trigger.store(true, Ordering::Release);
+        });
+        let payload = vec![0x5a; 8 << 20];
+        let started = Instant::now();
+        let err = DeadlineWriter::new(&server)
+            .write_all_before_unless(&payload, started + Duration::from_secs(10), || {
+                cancel.load(Ordering::Acquire)
+            })
+            .unwrap_err();
+        canceller.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled write must abort on poll slice, took {:?}",
+            started.elapsed()
+        );
     }
 }

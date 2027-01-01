@@ -1,7 +1,7 @@
 // ABOUTME: Holds two owned listener jobs for two permanent output workers.
 // ABOUTME: Startup waits for native synchronization initialization before opening admission.
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -70,6 +70,7 @@ impl<J> Mailbox<J> {
                     if first_wait {
                         state.ready[index] = true;
                         first_wait = false;
+                        self.changed.notify_all();
                     }
                     state = self.changed.wait(state).expect("output mailbox poisoned");
                 }
@@ -79,20 +80,23 @@ impl<J> Mailbox<J> {
         }
     }
     pub fn wait_ready(&self, deadline: Instant) -> bool {
+        let mut state = self.state.lock().expect("output mailbox poisoned");
         loop {
-            {
-                let state = self.state.lock().expect("output mailbox poisoned");
-                if state.phase == Phase::Exit {
-                    return false;
-                }
-                if state.ready == [true; 2] {
-                    return true;
-                }
-            }
-            if Instant::now() >= deadline {
+            if state.phase == Phase::Exit {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            if state.ready == [true; 2] {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .expect("output mailbox poisoned");
+            state = next;
         }
     }
     pub fn run(&self) {

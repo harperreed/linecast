@@ -80,6 +80,23 @@ impl HealthGate {
             .compare_exchange(expected.0, next.0, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
+    /// Marks the current operator epoch terminal when the encoder exits fatally, so admission
+    /// refuses new compressed listeners immediately rather than waiting for the next supervisor poll.
+    #[cfg_attr(not(target_os = "espidf"), allow(dead_code))]
+    pub(crate) fn mark_terminal(&self) {
+        let mut token = self.token();
+        while token.state() != State::Terminal {
+            let next =
+                Token::pack(token.operator_epoch(), State::Terminal).expect("epoch already fits");
+            match self
+                .token
+                .compare_exchange(token.0, next.0, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return,
+                Err(current) => token = Token(current),
+            }
+        }
+    }
     pub(crate) fn replace(&self) -> Result<u32, ()> {
         let mut token = self.token();
         loop {
