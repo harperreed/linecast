@@ -209,13 +209,14 @@ impl EncoderMetrics {
             return false;
         };
         self.window = window;
+        let elapsed_us = sample.us.saturating_sub(self.since_us);
         let window = Window {
             start_us: self.since_us,
             end_us: sample.us,
             epoch: self.epoch,
             window,
             task_runtime_us: sample.runtime.wrapping_sub(self.runtime_us),
-            runtime_valid: sample.us <= u64::from(u32::MAX),
+            runtime_valid: elapsed_us <= u64::from(u32::MAX),
             listeners_start: self.listeners,
             listeners_end: sample.listeners,
             frames: self.frames,

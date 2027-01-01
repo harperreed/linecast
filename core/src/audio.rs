@@ -15,6 +15,7 @@ pub struct SampleRing {
 
 impl SampleRing {
     pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "SampleRing capacity must be non-zero");
         Self {
             buf: vec![0; capacity],
             write: 0,
@@ -35,20 +36,51 @@ impl SampleRing {
         self.filled = 0;
     }
     pub fn push(&mut self, samples: &[i16]) {
-        let cap = self.buf.len();
-        for &s in samples {
-            self.buf[self.write] = s;
-            self.write = (self.write + 1) % cap;
+        if samples.is_empty() {
+            return;
         }
-        self.filled = (self.filled + samples.len()).min(cap);
+        let cap = self.buf.len();
+        let src = if samples.len() >= cap {
+            // Only the newest `cap` samples survive; advance `write` cleanly for full wrap.
+            let tail = &samples[samples.len() - cap..];
+            self.write = (self.write + samples.len() - cap) % cap;
+            tail
+        } else {
+            samples
+        };
+        let first = src.len().min(cap - self.write);
+        self.buf[self.write..self.write + first].copy_from_slice(&src[..first]);
+        let rest = src.len() - first;
+        if rest > 0 {
+            self.buf[..rest].copy_from_slice(&src[first..]);
+            self.write = rest;
+        } else {
+            self.write += first;
+            if self.write == cap {
+                self.write = 0;
+            }
+        }
+        self.filled = self.filled.saturating_add(samples.len()).min(cap);
     }
 
     pub fn copy_latest(&self, n: usize, out: &mut Vec<i16>) {
         out.clear();
         let n = n.min(self.filled);
+        if n == 0 {
+            return;
+        }
         let cap = self.buf.len();
-        let start = (self.write + cap - n) % cap;
-        out.extend((0..n).map(|i| self.buf[(start + i) % cap]));
+        let start = if self.write >= n {
+            self.write - n
+        } else {
+            self.write + cap - n
+        };
+        out.reserve(n);
+        let first = n.min(cap - start);
+        out.extend_from_slice(&self.buf[start..start + first]);
+        if first < n {
+            out.extend_from_slice(&self.buf[..n - first]);
+        }
     }
 }
 
@@ -212,6 +244,8 @@ struct StereoSums {
 
 impl StereoSums {
     fn push(&mut self, sample: i32) {
+        // Clamp to signed 24-bit bounds so release builds cannot overflow `i64` sum_sq.
+        let sample = sample.clamp(-8_388_608, 8_388_607);
         let x = i64::from(sample);
         self.sums.count += 1;
         self.sums.sum += x;

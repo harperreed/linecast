@@ -120,9 +120,10 @@ impl Mp3Encoder {
         Ok(())
     }
     pub fn reset(&mut self) -> io::Result<()> {
-        // Release old state first so reset never temporarily owns two encoders.
-        drop(self.codec.take());
-        self.codec = Some(mp3_encoder()?);
+        match self.codec.as_mut() {
+            Some(codec) => codec.reset(),
+            None => self.codec = Some(mp3_encoder()?),
+        }
         self.filled = 0;
         Ok(())
     }

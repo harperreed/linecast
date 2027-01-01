@@ -48,36 +48,36 @@ void shine_format_bitstream(shine_global_config *config) {
 
 static void encodeMainData(shine_global_config *config) {
   int gr, ch, sfb;
-  shine_side_info_t si = config->side_info;
+  const shine_side_info_t *si = &config->side_info;
 
   for (gr = 0; gr < config->mpeg.granules_per_frame; gr++) {
     for (ch = 0; ch < config->wave.channels; ch++) {
-      gr_info *gi = &(si.gr[gr].ch[ch].tt);
+      const gr_info *gi = &(si->gr[gr].ch[ch].tt);
       unsigned slen1 = shine_slen1_tab[gi->scalefac_compress];
       unsigned slen2 = shine_slen2_tab[gi->scalefac_compress];
       int *ix = &config->l3_enc[ch][gr][0];
 
-      if (gr == 0 || si.scfsi[ch][0] == 0)
+      if (gr == 0 || si->scfsi[ch][0] == 0)
         for (sfb = 0; sfb < 6; sfb++)
           shine_putbits(&config->bs, config->scalefactor.l[gr][ch][sfb], slen1);
-      if (gr == 0 || si.scfsi[ch][1] == 0)
+      if (gr == 0 || si->scfsi[ch][1] == 0)
         for (sfb = 6; sfb < 11; sfb++)
           shine_putbits(&config->bs, config->scalefactor.l[gr][ch][sfb], slen1);
-      if (gr == 0 || si.scfsi[ch][2] == 0)
+      if (gr == 0 || si->scfsi[ch][2] == 0)
         for (sfb = 11; sfb < 16; sfb++)
           shine_putbits(&config->bs, config->scalefactor.l[gr][ch][sfb], slen2);
-      if (gr == 0 || si.scfsi[ch][3] == 0)
+      if (gr == 0 || si->scfsi[ch][3] == 0)
         for (sfb = 16; sfb < 21; sfb++)
           shine_putbits(&config->bs, config->scalefactor.l[gr][ch][sfb], slen2);
 
-      Huffmancodebits(config, ix, gi);
+      Huffmancodebits(config, ix, (gr_info *)gi);
     }
   }
 }
 
 static void encodeSideInfo(shine_global_config *config) {
   int gr, ch, scfsi_band, region;
-  shine_side_info_t si = config->side_info;
+  const shine_side_info_t *si = &config->side_info;
 
   shine_putbits(&config->bs, 0x7ff, 11);
   shine_putbits(&config->bs, config->mpeg.version, 2);
@@ -96,26 +96,26 @@ static void encodeSideInfo(shine_global_config *config) {
   if (config->mpeg.version == MPEG_I) {
     shine_putbits(&config->bs, 0, 9);
     if (config->wave.channels == 2)
-      shine_putbits(&config->bs, si.private_bits, 3);
+      shine_putbits(&config->bs, si->private_bits, 3);
     else
-      shine_putbits(&config->bs, si.private_bits, 5);
+      shine_putbits(&config->bs, si->private_bits, 5);
   } else {
     shine_putbits(&config->bs, 0, 8);
     if (config->wave.channels == 2)
-      shine_putbits(&config->bs, si.private_bits, 2);
+      shine_putbits(&config->bs, si->private_bits, 2);
     else
-      shine_putbits(&config->bs, si.private_bits, 1);
+      shine_putbits(&config->bs, si->private_bits, 1);
   }
 
   if (config->mpeg.version == MPEG_I)
     for (ch = 0; ch < config->wave.channels; ch++) {
       for (scfsi_band = 0; scfsi_band < 4; scfsi_band++)
-        shine_putbits(&config->bs, si.scfsi[ch][scfsi_band], 1);
+        shine_putbits(&config->bs, si->scfsi[ch][scfsi_band], 1);
     }
 
   for (gr = 0; gr < config->mpeg.granules_per_frame; gr++)
     for (ch = 0; ch < config->wave.channels; ch++) {
-      gr_info *gi = &(si.gr[gr].ch[ch].tt);
+      const gr_info *gi = &(si->gr[gr].ch[ch].tt);
 
       shine_putbits(&config->bs, gi->part2_3_length, 12);
       shine_putbits(&config->bs, gi->big_values, 9);

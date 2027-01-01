@@ -102,11 +102,10 @@ typedef struct {
   int32_t xrmax;                /* maximum of xrabs array */
   int32_t en_tot[MAX_GRANULES]; /* gr */
   int32_t en[MAX_GRANULES][21];
-  int32_t xm[MAX_GRANULES][21];
   int32_t xrmaxl[MAX_GRANULES];
   double steptab[128];   /* 2**(-x/4)  for x = -127..0 */
   int32_t steptabi[128]; /* 2**(-x/4)  for x = -127..0 */
-  int int2idx[10000];    /* x**(3/4)   for x = 0..9999 */
+  uint16_t int2idx[10000]; /* x**(3/4) for x = 0..9999 (values 0..1000, fits in 20 KiB) */
 } l3loop_t;
 
 typedef struct {

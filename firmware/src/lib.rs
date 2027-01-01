@@ -143,11 +143,8 @@ fn run_inner() -> Result<Infallible> {
     let mut mdns = net::start_mdns(&hostname)?;
 
     let network = station.network();
-    // Serial setup answering is not health: the image is marked valid only after the network
-    // has held an address for a minute, as before.
-    ota::mark_valid_when_healthy(network.clone());
     stream::start(stream_ring, &mut mdns, network.clone())?;
-    let sonos = sonos::start(store.clone(), nvs, network)?;
+    let sonos = sonos::start(store.clone(), nvs, network.clone())?;
     let _server = web::start(store.clone(), sonos, input)?;
     // Capture only supplies a recognition ring when Shazam is enabled.
     if let Some(ring) = ring {
@@ -155,6 +152,9 @@ fn run_inner() -> Result<Infallible> {
     } else {
         log::info!("shazam: disabled by cfg");
     }
+    // Start OTA validation only after all subsystems have booted; it also requires capture,
+    // encoder and network health to stay continuously up before marking the running slot valid.
+    ota::mark_valid_when_healthy(network);
 
     health::supervise(station, Mode::Normal, service)
 }

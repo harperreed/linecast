@@ -60,6 +60,7 @@ unsafe impl Send for Encoder {}
 extern "C" {
     fn shazam_mp3_open(allocator: *const Allocator) -> *mut c_void;
     fn shazam_mp3_encode(encoder: *mut c_void, pcm: *mut i16, output: *mut u8) -> i32;
+    fn shazam_mp3_reset(encoder: *mut c_void);
     fn shazam_mp3_close(encoder: *mut c_void);
     #[cfg(feature = "encoder-probe")]
     fn shazam_mp3_receipt(encoder: *const c_void, out: *mut EncoderReceipt) -> i32;
@@ -110,6 +111,12 @@ impl Encoder {
             2 => Err(Error::Frame),
             _ => Err(Error::Encode),
         }
+    }
+    /// Resets mutable filter, reservoir and bitstream state in place without reallocating or
+    /// recomputing Shine's constant lookup tables.
+    pub fn reset(&mut self) {
+        // SAFETY: Exclusive owned encoder state is live and initialized.
+        unsafe { shazam_mp3_reset(self.state.as_ptr()) };
     }
 }
 impl Drop for Encoder {

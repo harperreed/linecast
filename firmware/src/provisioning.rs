@@ -189,7 +189,10 @@ impl Service {
             }
             Action::StartTrial { trial, credentials } => {
                 self.committed_applied = false;
-                let leaving = station.joined().then(net::disconnect_count);
+                // Sample disconnect_count before checking joined() so an AP drop between the two
+                // cannot strand `leaving` waiting for a disconnect event that already occurred.
+                let disconnects_before = net::disconnect_count();
+                let leaving = station.joined().then_some(disconnects_before);
                 match station.join(&credentials) {
                     Ok(()) => {
                         log::info!("setup: trying new Wi-Fi settings");
@@ -274,7 +277,7 @@ impl Service {
             return;
         };
         let count = net::disconnect_count();
-        if trial.leaving.is_some_and(|before| before != count) {
+        if trial.leaving.is_some_and(|before| before != count) || !station.joined() {
             trial.leaving = None;
         }
         // An address counts only once the previous network is gone: before that it is the

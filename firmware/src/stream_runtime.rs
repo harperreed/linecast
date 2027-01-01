@@ -157,6 +157,33 @@ impl Runtime {
         OutputFormat::from_code(code)
             .expect("active_code is only ever stored from OutputFormat::code")
     }
+    /// Pre-slot routing check without taking a Lease (used for HEAD and early refusals).
+    #[cfg_attr(not(target_os = "espidf"), allow(dead_code))]
+    pub fn route(&self, request: &StreamRequest) -> Route {
+        if !self.health.healthy() {
+            let route = request.route(self.active_format_unlocked());
+            if matches!(
+                route,
+                Route::Buffered(_)
+                    | Route::Stream(stream_http::Format::Flac | stream_http::Format::Mp3)
+            ) {
+                return Route::Refuse(stream_http::Status::ServiceUnavailable);
+            }
+        }
+        let active = self.active.lock().unwrap();
+        let route = request
+            .route(active.format)
+            .with_buffer_availability(!self.recognition);
+        let compressed = matches!(
+            route,
+            Route::Buffered(_)
+                | Route::Stream(stream_http::Format::Flac | stream_http::Format::Mp3)
+        );
+        if compressed && !self.health.healthy() {
+            return Route::Refuse(stream_http::Status::ServiceUnavailable);
+        }
+        route
+    }
     /// Admission and the idle commit predicate share this lock. The lease survives socket close.
     pub fn admit(&self, request: &StreamRequest) -> (Route, Option<Lease>) {
         if !self.health.healthy() {
@@ -178,6 +205,9 @@ impl Runtime {
             Route::Buffered(_)
                 | Route::Stream(stream_http::Format::Flac | stream_http::Format::Mp3)
         );
+        if compressed && !self.health.healthy() {
+            return (Route::Refuse(stream_http::Status::ServiceUnavailable), None);
+        }
         let lease = compressed.then(|| {
             self.listeners.fetch_add(1, Ordering::Relaxed);
             Lease {

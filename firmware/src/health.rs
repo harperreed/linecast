@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+use esp_idf_svc::hal::interrupt::IsrCriticalSection;
 use esp_idf_svc::sys::{self, esp};
 use esp_shazam_core::appliance_health::{
     self, classify_boot, BootRecord, Capture, Encoder, Inputs, Mode, Reason, ResetReason, Status,
@@ -17,12 +18,16 @@ use crate::provisioning::Service;
 /// The encoded boot record. `.rtc_noinit` is RTC memory that the bootloader and ESP-IDF's startup
 /// neither load nor clear, so it survives a software, panic or watchdog reset and is lost with
 /// power. Its content before the first `begin` is whatever the memory held: `classify_boot` trusts
-/// only a valid checksum. Four atomics give word-sized stores without a lock.
+/// only a valid checksum. `RECORD_CS` enters an ESP-IDF critical section (disabling local-core
+/// preemption and taking a cross-core portMUX spinlock) so a higher-priority task on the same core
+/// (`esp_timer` or `ota-restart`) can never preempt a holder and spin on it.
 #[link_section = ".rtc_noinit"]
 static RECORD: [AtomicU32; RECORD_BYTES / 4] = [const { AtomicU32::new(0) }; RECORD_BYTES / 4];
+static RECORD_CS: IsrCriticalSection = IsrCriticalSection::new();
 /// Set by the first `restart` call. From then on nobody feeds the watchdog or rewrites the record.
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 static BOOT_DEADLINE: AtomicPtr<sys::esp_timer> = AtomicPtr::new(std::ptr::null_mut());
+static BOOT_COMPLETE: AtomicBool = AtomicBool::new(false);
 /// This boot's mode: 0 normal, 1 safe, 2 setup.
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// Whether Wi-Fi credentials are stored, as the provisioning controller last said. Improv
@@ -47,7 +52,12 @@ const POLL: Duration = Duration::from_secs(1);
 /// second to answer.
 pub const SERIAL_POLL: Duration = Duration::from_millis(10);
 
-fn load() -> [u8; RECORD_BYTES] {
+fn with_record_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = RECORD_CS.enter();
+    f()
+}
+
+fn load_locked() -> [u8; RECORD_BYTES] {
     let mut bytes = [0; RECORD_BYTES];
     for (chunk, word) in bytes.chunks_exact_mut(4).zip(&RECORD) {
         chunk.copy_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
@@ -55,7 +65,7 @@ fn load() -> [u8; RECORD_BYTES] {
     bytes
 }
 
-fn store(record: &BootRecord) {
+fn store_locked(record: &BootRecord) {
     let bytes = record.encode();
     for (chunk, word) in bytes.chunks_exact(4).zip(&RECORD) {
         let value = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -63,9 +73,36 @@ fn store(record: &BootRecord) {
     }
 }
 
+fn load() -> [u8; RECORD_BYTES] {
+    with_record_lock(load_locked)
+}
+
+fn store(record: &BootRecord) {
+    with_record_lock(|| store_locked(record));
+}
+
 /// The record as `begin` or a later update left it.
 fn current() -> BootRecord {
     BootRecord::decode(&load()).unwrap_or_else(|| BootRecord::fresh(ResetReason::Other))
+}
+
+/// True only after boot has reached `supervise` in normal mode with capture, encoder and network all healthy.
+pub fn is_healthy_for_ota() -> bool {
+    if !BOOT_COMPLETE.load(Ordering::Acquire)
+        || MODE.load(Ordering::Relaxed) != 0
+        || RESTARTING.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    let observed = OBSERVED.load(Ordering::Relaxed);
+    Capture::from_code(observed as u8) == Capture::Ok
+        && Encoder::from_code((observed >> 8) as u8) == Encoder::Healthy
+        && (observed >> 16) != 0
+}
+
+/// Consecutive healthy seconds recorded by the 1 Hz supervisor; resets to 0 on any unhealthy tick.
+pub fn healthy_for_s() -> u32 {
+    HEALTHY_FOR_S.load(Ordering::Relaxed)
 }
 
 fn reset_reason() -> ResetReason {
@@ -209,9 +246,12 @@ pub fn status_json() -> String {
 pub fn restart(reason: Reason) -> ! {
     // Only the first caller writes: a second reason must not be counted on top of the first.
     if !RESTARTING.swap(true, Ordering::SeqCst) {
-        let mut record = current();
-        record.request_restart(reason);
-        store(&record);
+        with_record_lock(|| {
+            let mut record = BootRecord::decode(&load_locked())
+                .unwrap_or_else(|| BootRecord::fresh(ResetReason::Other));
+            record.request_restart(reason);
+            store_locked(&record);
+        });
     }
     // SAFETY: ESP-IDF is initialized; the call takes no arguments and never returns.
     unsafe { sys::esp_restart() }
@@ -233,9 +273,15 @@ fn arm_boot_deadline() {
     };
     let mut timer = std::ptr::null_mut();
     // SAFETY: args and the out-pointer live for the call; IDF copies the arguments.
-    let armed = esp!(unsafe { sys::esp_timer_create(&args, &mut timer) }).and_then(|()| {
+    let created = esp!(unsafe { sys::esp_timer_create(&args, &mut timer) });
+    let armed = created.and_then(|()| {
         // SAFETY: timer was just created and is not running.
-        esp!(unsafe { sys::esp_timer_start_once(timer, BOOT_DEADLINE_MS * 1_000) })
+        let started = esp!(unsafe { sys::esp_timer_start_once(timer, BOOT_DEADLINE_MS * 1_000) });
+        if started.is_err() && !timer.is_null() {
+            // SAFETY: timer was created above and failed to start; free its handle.
+            unsafe { sys::esp_timer_delete(timer) };
+        }
+        started
     });
     match armed {
         Ok(()) => BOOT_DEADLINE.store(timer, Ordering::Release),
@@ -244,6 +290,7 @@ fn arm_boot_deadline() {
 }
 
 fn cancel_boot_deadline() {
+    BOOT_COMPLETE.store(true, Ordering::Release);
     let timer = BOOT_DEADLINE.swap(std::ptr::null_mut(), Ordering::AcqRel);
     if timer.is_null() {
         return;
@@ -348,9 +395,18 @@ pub fn supervise(station: WifiStation, mode: Mode, mut service: Service) -> ! {
                 // `restart` on another task owns the record once it has begun. A store that
                 // slips into the instant after this check could drop that restart's reason;
                 // the reset then reads as a plain software reset, which is not counted.
-                if record != kept && !RESTARTING.load(Ordering::SeqCst) {
-                    store(&record);
-                    log::info!("health: healthy; consecutive failures cleared");
+                if record != kept {
+                    let cleared = with_record_lock(|| {
+                        if RESTARTING.load(Ordering::SeqCst) {
+                            false
+                        } else {
+                            store_locked(&record);
+                            true
+                        }
+                    });
+                    if cleared {
+                        log::info!("health: healthy; consecutive failures cleared");
+                    }
                 }
                 // SAFETY: resets the calling task's own subscription.
                 unsafe { sys::esp_task_wdt_reset() };

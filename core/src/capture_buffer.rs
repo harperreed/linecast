@@ -111,17 +111,40 @@ impl CaptureBuffer {
         self.sequence = sequence;
         self.era = era;
         self.accepted = accepted;
-        for &sample in &samples[..whole] {
+        let block_samples = self.samples.len();
+        let max_retained = (self.ring.capacity() / self.ring.block_frames()) as u32;
+        let mut pos = 0;
+        while pos < whole {
+            // Fast path: full DMA blocks with no staged prefix commit directly without a staging copy.
+            if self.staged == 0 && whole - pos >= block_samples {
+                let (sequence, era) = self.next_identity()?;
+                self.head += self.ring.block_frames() as u64;
+                self.retained = (self.retained + 1).min(max_retained);
+                self.ring.commit(
+                    (sequence, era),
+                    (self.head, self.generation),
+                    self.retained,
+                    Some(&samples[pos..pos + block_samples]),
+                    Some(accepted_at_us),
+                    &mut commit_clock,
+                );
+                self.sequence = sequence;
+                self.era = era;
+                pos += block_samples;
+                continue;
+            }
             if self.staged == 0 {
                 self.staged_since = Some(accepted_at_us);
             }
-            self.samples[self.staged] = sample;
-            self.staged += 1;
-            if self.staged == self.samples.len() {
+            let take = (block_samples - self.staged).min(whole - pos);
+            self.samples[self.staged..self.staged + take]
+                .copy_from_slice(&samples[pos..pos + take]);
+            self.staged += take;
+            pos += take;
+            if self.staged == block_samples {
                 let (sequence, era) = self.next_identity()?;
                 self.head += self.ring.block_frames() as u64;
-                self.retained = (self.retained + 1)
-                    .min((self.ring.capacity() / self.ring.block_frames()) as u32);
+                self.retained = (self.retained + 1).min(max_retained);
                 self.ring.commit(
                     (sequence, era),
                     (self.head, self.generation),
@@ -450,6 +473,40 @@ mod models {
                 }
             });
         }
+    }
+
+    #[test]
+    fn model_single_slot_overwrite_returns_original_or_rejects() {
+        builder().check(|| {
+            let (mut publisher, ring) = CaptureBuffer::new(1, 1);
+            let first = ring.cursor_now().unwrap();
+            publisher
+                .publish(&[1, -1], 0x1_ffff_fffe, || 0x2_aaaa_5555)
+                .unwrap();
+            let reader_ring = ring.clone();
+            let reader = loom::thread::spawn(move || {
+                let mut cursor = first;
+                let mut out = [0; 2];
+                match reader_ring.read(&mut cursor, &mut out) {
+                    Ok(read) if read.frames == 1 => {
+                        assert_eq!(out, [1, -1]);
+                        let receipt = read.receipt.unwrap();
+                        assert_eq!(receipt.oldest_accepted_us, 0x1_ffff_fffe);
+                        assert_eq!(receipt.committed_at_us, 0x2_aaaa_5555);
+                        assert_eq!(
+                            (receipt.generation, receipt.source_start, receipt.source_end),
+                            (0, 0, 1)
+                        );
+                    }
+                    Err(ReadError::Retry | ReadError::Overrun) => assert_eq!(cursor, first),
+                    result => panic!("unexpected read {result:?}"),
+                }
+            });
+            publisher
+                .publish(&[2, -2], 0x3_1234_abcd, || 0x4_8765_dcba)
+                .unwrap();
+            reader.join().unwrap();
+        });
     }
 
     #[test]

@@ -141,32 +141,74 @@ mod device {
             let (code, body) = match crate::ota::status() {
                 Ok(Some(status)) => (200, serde_json::to_string(&status)?),
                 Ok(None) => (503, error_json("upload in progress")),
-                Err(error) => (500, error_json(error.to_string().replace('"', "'"))),
+                Err(error) => (500, error_json(error)),
             };
             json(request, code, &JSON, body.as_bytes())
         })?;
         server.fn_handler::<anyhow::Error, _>("/api/ota", Method::Post, move |mut request| {
             // The body is the raw app image, streamed straight into the other slot; one upload at a time.
+            const OTA_UPLOAD_DEADLINE: Duration = Duration::from_secs(180);
+            const OTA_READ_SLICE: Duration = Duration::from_secs(20);
             let socket = RequestSocket::of(&mut request)?;
+            if transfer_encoding(socket.raw).is_some() {
+                let body = error_json("Transfer-Encoding not supported; send Content-Length");
+                json(request, 400, &JSON_CLOSE, body.as_bytes())?;
+                drop(socket);
+                return Ok(());
+            }
+            let declared = match request.header("Content-Length") {
+                None => None,
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                        let body = error_json("Invalid Content-Length");
+                        json(request, 400, &JSON_CLOSE, body.as_bytes())?;
+                        drop(socket);
+                        return Ok(());
+                    }
+                    match trimmed.parse::<usize>() {
+                        Ok(n) => Some(n),
+                        Err(_) => {
+                            let body = error_json("Content-Length out of range");
+                            json(request, 413, &JSON_CLOSE, body.as_bytes())?;
+                            drop(socket);
+                            return Ok(());
+                        }
+                    }
+                }
+            };
             let token = request.header("X-Ota-Token").map(str::to_owned);
-            let declared = request
-                .header("Content-Length")
-                .and_then(|value| value.trim().parse::<usize>().ok());
-            socket.set_read_timeout(Duration::from_secs(20))?;
+            let deadline = std::time::Instant::now() + OTA_UPLOAD_DEADLINE;
             let outcome = crate::ota::upload(token.as_deref(), declared, |out| {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "OTA upload deadline exceeded",
+                    ));
+                }
+                socket.set_read_timeout(remaining.min(OTA_READ_SLICE))?;
                 request
                     .read(out)
                     .map_err(|_| std::io::Error::other("HTTP body read failed"))
             });
             let (code, body) = match outcome {
-                Ok(Ok(description)) => (
-                    202,
-                    format!(
-                        "{{\"accepted\":true,\"version\":\"{}\",\"elf_sha256\":\"{}\",\"restarting_in_s\":1}}",
-                        description.version.replace('"', "'"),
-                        esp_shazam_core::ota_image::hex(&description.elf_sha256)
-                    ),
-                ),
+                Ok(Ok(description)) => {
+                    #[derive(serde::Serialize)]
+                    struct Accepted<'a> {
+                        accepted: bool,
+                        version: &'a str,
+                        elf_sha256: String,
+                        restarting_in_s: u32,
+                    }
+                    let body = serde_json::to_string(&Accepted {
+                        accepted: true,
+                        version: &description.version,
+                        elf_sha256: esp_shazam_core::ota_image::hex(&description.elf_sha256),
+                        restarting_in_s: 1,
+                    })?;
+                    (202, body)
+                }
                 Ok(Err(crate::ota::Refusal::Disabled)) => (403, error_json("over-the-air updates are not on for this board; the choice is made over USB (scripts/improv-serial updates on)")),
                 Ok(Err(crate::ota::Refusal::Token)) => (401, error_json("missing or wrong X-Ota-Token")),
                 Ok(Err(crate::ota::Refusal::Length)) => (411, error_json("Content-Length required")),
@@ -458,9 +500,12 @@ mod device {
         }
 
         fn set_read_timeout(&self, remaining: Duration) -> std::io::Result<()> {
+            // lwIP truncates timeval to whole milliseconds and treats 0 ms as an infinite timeout.
+            // Round sub-millisecond remainders up to 1 ms so a slow POST can never hang httpd.
+            let ms = remaining.as_nanos().div_ceil(1_000_000).max(1);
             let timeout = sys::timeval {
-                tv_sec: remaining.as_secs() as _,
-                tv_usec: remaining.subsec_micros().max(1) as _,
+                tv_sec: (ms / 1_000) as _,
+                tv_usec: ((ms % 1_000) * 1_000) as _,
             };
             // SAFETY: the HTTP handler owns this live request; timeout is valid for its size.
             let result = unsafe {
@@ -530,9 +575,16 @@ impl RequestError {
     }
 }
 
-/// `{"error":"<message>"}` for messages that hold no double quote.
+/// Serializes `{"error":"<message>"}` with full JSON escaping for quotes, backslashes and control chars.
 fn error_json(message: impl std::fmt::Display) -> String {
-    format!("{{\"error\":\"{message}\"}}")
+    #[derive(serde::Serialize)]
+    struct ErrorBody {
+        error: String,
+    }
+    serde_json::to_string(&ErrorBody {
+        error: message.to_string(),
+    })
+    .unwrap_or_else(|_| r#"{"error":"internal error"}"#.to_owned())
 }
 
 pub fn read_json_body<const LIMIT: usize>(
@@ -642,6 +694,23 @@ mod request_error_tests {
         assert_eq!(
             RequestError::TooLarge.body(512),
             r#"{"error":"Body exceeds 512 bytes"}"#
+        );
+    }
+
+    #[test]
+    fn error_json_escapes_quotes_and_backslashes() {
+        let malformed = esp_shazam_core::input_gain::GainError::Malformed;
+        let json = super::error_json(malformed);
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(
+            parsed["error"].as_str(),
+            Some(malformed.to_string().as_str())
+        );
+        let tricky = super::error_json("bad \"quote\" and \\backslash\\\nline");
+        let parsed: serde_json::Value = serde_json::from_str(&tricky).expect("valid JSON");
+        assert_eq!(
+            parsed["error"].as_str(),
+            Some("bad \"quote\" and \\backslash\\\nline")
         );
     }
 }

@@ -73,6 +73,8 @@ static RESTART: AtomicBool = AtomicBool::new(false);
 static CAPTURE_STATE: AtomicU8 = AtomicU8::new(Capture::Ok as u8);
 static RESTART_FAILURES: Handoff = Handoff::new();
 static FRAMES: AtomicU32 = AtomicU32::new(0);
+/// Frames that passed the post-read overflow check; feeds `CaptureHealth` so overflow thrashing cannot hide.
+static ACCEPTED_FRAMES: AtomicU32 = AtomicU32::new(0);
 static DROPPED: AtomicU32 = AtomicU32::new(0);
 static READ_ERRORS: AtomicU32 = AtomicU32::new(0);
 static RESTARTS: AtomicU32 = AtomicU32::new(0);
@@ -245,9 +247,12 @@ fn capture(
     // Clocks ran during codec setup; flush startup backlog before the overflow baseline.
     #[cfg(feature = "startup-capture-trace")]
     crate::startup_capture_trace::CAPTURE.publish(crate::startup_capture_trace::observation(21, 0));
-    let initial = rx.restart().map_err(|error| error.code());
-    RESTART_FAILURES.observe_restart_result(FailureKind::InitialFlush, initial);
-    let mut overflow_seen = i2s_capture::counters().queue_overflows;
+    let initial = rx
+        .restart_with_overflow_baseline()
+        .map_err(|error| error.code());
+    RESTART_FAILURES.observe_restart_result(FailureKind::InitialFlush, initial.map(|_| ()));
+    let mut restart_needed = initial.is_err();
+    let mut overflow_seen = initial.unwrap_or_else(|_| i2s_capture::counters().queue_overflows);
     #[cfg(feature = "startup-capture-trace")]
     crate::startup_capture_trace::CAPTURE.publish(crate::startup_capture_trace::observation(
         22,
@@ -302,7 +307,6 @@ fn capture(
             SUPERVISOR_RESTARTS.fetch_add(u32::from(supervisor_restart), Ordering::Relaxed);
             OVERFLOW_RESTARTS.fetch_add(u32::from(overflow_restart), Ordering::Relaxed);
             read_timing.reset();
-            overflow_seen = overflow;
             let discarded = publisher
                 .invalidate()
                 .unwrap_or_else(|_| publication_exhausted());
@@ -321,7 +325,9 @@ fn capture(
                 r.words[9] = settle_frames as u32;
                 crate::startup_capture_trace::CAPTURE.publish(r);
             }
-            let restarted = rx.restart().map_err(|error| error.code());
+            let restarted = rx
+                .restart_with_overflow_baseline()
+                .map_err(|error| error.code());
             #[cfg(feature = "startup-capture-trace")]
             if trace_fault {
                 crate::startup_capture_trace::CAPTURE.publish(
@@ -330,7 +336,37 @@ fn capture(
                 trace.restarted();
                 trace_next_read = true;
             }
-            RESTART_FAILURES.observe_restart_result(FailureKind::RecoveryRestart, restarted);
+            RESTART_FAILURES
+                .observe_restart_result(FailureKind::RecoveryRestart, restarted.map(|_| ()));
+            match restarted {
+                Ok(seen) => {
+                    overflow_seen = seen;
+                    restart_needed = false;
+                }
+                Err(_) => {
+                    overflow_seen = i2s_capture::counters().queue_overflows;
+                    restart_needed = true;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            }
+        } else if restart_needed {
+            // A prior enable failed and left I2S disabled; retry restart rather than reading a stopped channel.
+            let restarted = rx
+                .restart_with_overflow_baseline()
+                .map_err(|error| error.code());
+            RESTART_FAILURES
+                .observe_restart_result(FailureKind::RecoveryRestart, restarted.map(|_| ()));
+            match restarted {
+                Ok(seen) => {
+                    overflow_seen = seen;
+                    restart_needed = false;
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            }
         }
         #[cfg(feature = "startup-capture-trace")]
         let trace_read_begin = if !trace.complete() || trace_next_read {
@@ -374,6 +410,7 @@ fn capture(
             DROPPED.fetch_add((n / 8) as u32, Ordering::Relaxed);
             continue;
         }
+        ACCEPTED_FRAMES.fetch_add((n / 8) as u32, Ordering::Relaxed);
         #[cfg(feature = "startup-capture-trace")]
         if trace_next_read {
             let mut r = crate::startup_capture_trace::observation(33, 0);
@@ -469,11 +506,12 @@ fn supervise(raw: SharedStreamRing) -> ! {
         STALL_MS,
         RECOVERY_MS,
         launched / 1_000,
-        FRAMES.load(Ordering::Relaxed),
+        ACCEPTED_FRAMES.load(Ordering::Relaxed),
     );
     loop {
         crate::stream::supervise_encoder(&mut encoder_health, &raw, micros());
-        let state = match health.observe(micros() / 1_000, FRAMES.load(Ordering::Relaxed)) {
+        let state = match health.observe(micros() / 1_000, ACCEPTED_FRAMES.load(Ordering::Relaxed))
+        {
             Action::Restart => {
                 RESTART.store(true, Ordering::Release);
                 HEALTH_RESTART_REQUESTS.fetch_add(1, Ordering::Relaxed);

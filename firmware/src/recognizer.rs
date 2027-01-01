@@ -43,10 +43,14 @@ fn run(ring: SharedRing, store: SharedStore, config: PolicyConfig) {
     let mut clock_was_synced = false;
     loop {
         std::thread::sleep(TICK);
-        // The audio thread meters the level into the store, so the policy and the page read one number.
+        // The audio thread meters the level into the store; ignore stale readings if capture stalled.
         let (level, has_now) = {
             let store = store.lock().expect("store lock");
-            (store.level_dbfs(), store.has_now())
+            let fresh_level = match store.level_sample() {
+                Some((dbfs, measured)) if measured.elapsed() < Duration::from_secs(5) => dbfs,
+                _ => esp_shazam_core::audio::SILENCE_DBFS,
+            };
+            (fresh_level, store.has_now())
         };
         let clock_synced = net::clock_synced();
         if clock_synced && !clock_was_synced {

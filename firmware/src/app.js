@@ -34,6 +34,7 @@ let sonosSnapshot = null;
 let sonosBusy = false;
 let sonosEdited = false;
 let sonosPending = null;
+let sonosQueued = null;
 let sonosVersion = 0;
 
 function renderSonos(s, observed = true) {
@@ -53,6 +54,12 @@ function renderSonos(s, observed = true) {
       set('sonos-action-status', 'textContent', confirmed ? 'Setting saved.' : (s.last_error || 'Setting not confirmed; check the destination and retry.'));
       sonosPending = null;
       sonosEdited = false;
+    }
+  } else if (sonosQueued && observed) {
+    const changed = s.state !== sonosQueued.state || (s.last_error && s.last_error !== sonosQueued.previousError);
+    if (changed || Date.now() >= sonosQueued.until) {
+      set('sonos-action-status', 'textContent', '');
+      sonosQueued = null;
     }
   }
   const select = $('sonos-destination');
@@ -91,7 +98,7 @@ function renderSonos(s, observed = true) {
     const player = $('player');
     if (player && player.getAttribute('src') !== streamUrl) player.setAttribute('src', streamUrl);
   }
-  set('sonos-autoplay', 'checked', s.config.autoplay);
+  set('sonos-autoplay', 'checked', sonosPending?.action === 'autoplay' ? sonosPending.enabled : s.config.autoplay);
   set('sonos-buffer', 'value', sonosPending?.preset || s.config.buffer_preset);
   set('sonos-buffer', 'disabled', sonosBusy || Boolean(sonosPending) || !s.buffer_available);
   set('sonos-buffer-note', 'textContent', s.buffer_available
@@ -111,7 +118,7 @@ function renderSonos(s, observed = true) {
   set('sonos-select', 'disabled', sonosBusy || Boolean(sonosPending) || !select?.value || select?.value === s.config.player_id);
   set('sonos-play', 'disabled', sonosBusy || Boolean(sonosPending) || !s.config.player_id || select?.value !== s.config.player_id);
   set('sonos-stop', 'disabled', sonosBusy || (!s.active_player_id && s.state === 'stopped'));
-  set('sonos-autoplay', 'disabled', sonosBusy || Boolean(sonosPending));
+  set('sonos-autoplay', 'disabled', sonosBusy || Boolean(sonosPending) || s.config.enabled === false);
 }
 
 async function sendSonos(action) {
@@ -130,6 +137,9 @@ async function sendSonos(action) {
     if (!response.ok) throw new Error(result.error || 'Sonos request failed.');
     if (action.action === 'select' || action.action === 'autoplay' || action.action === 'buffer' || action.action === 'format' || action.action === 'enable') {
       sonosPending = { ...action, previousError: sonosSnapshot?.last_error, until: Date.now() + 10000 };
+      sonosQueued = null;
+    } else {
+      sonosQueued = { state: sonosSnapshot?.state, previousError: sonosSnapshot?.last_error, until: Date.now() + 10000 };
     }
     set('sonos-action-status', 'textContent', 'Request queued; waiting for the controller.');
     return true;
@@ -176,25 +186,43 @@ $('sonos-format')?.addEventListener('change', () => sendSonos({ action: 'format'
 $('sonos-buffer')?.addEventListener('change', () => sendSonos({ action: 'buffer', preset: $('sonos-buffer').value }));
 $('sonos-autoplay')?.addEventListener('change', () => sendSonos({ action: 'autoplay', enabled: $('sonos-autoplay').checked }));
 $('sonos-enabled')?.addEventListener('change', () => sendSonos({ action: 'enable', enabled: $('sonos-enabled').checked }));
+// Schedule a non-overlapping poll that pauses while the tab is hidden.
+function poll(fn, ms) {
+  let active = false;
+  setInterval(() => {
+    if (document.hidden || active) return;
+    active = true;
+    Promise.resolve(fn()).finally(() => { active = false; });
+  }, ms);
+}
 // Input gain: one request, confirmed by reading the status back; the select is disabled meanwhile.
 let inputBusy = false;
+let lastInputGain = null;
+let inputVersion = 0;
 async function refreshInput() {
   const select = $('input-gain');
   if (!select || inputBusy) return;
+  const version = inputVersion;
   try {
     const response = await fetch('/api/input', { cache: 'no-store', signal: AbortSignal.timeout(2500) });
     if (!response.ok) throw new Error('Input gain unavailable');
     const status = await response.json();
-    if (!inputBusy && document.activeElement !== select) select.value = String(status.gain_db);
+    if (inputBusy || version !== inputVersion) return;
+    lastInputGain = String(status.gain_db);
+    if (document.activeElement !== select) select.value = lastInputGain;
     select.disabled = false;
   } catch (error) {
-    select.disabled = true;
+    if (!inputBusy && version === inputVersion) {
+      select.disabled = true;
+      set('input-gain-note', 'textContent', 'Input gain unavailable; retrying…');
+    }
   }
 }
 async function sendInput(gainDb) {
   const select = $('input-gain');
   if (!select || inputBusy) return;
   inputBusy = true;
+  ++inputVersion;
   select.disabled = true;
   set('input-gain-note', 'textContent', 'Applying…');
   try {
@@ -204,17 +232,20 @@ async function sendInput(gainDb) {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Input gain request failed.');
-    select.value = String(result.gain_db);
+    lastInputGain = String(result.gain_db);
+    select.value = lastInputGain;
     set('input-gain-note', 'textContent', `Input gain ${result.gain_db} dB applied and saved. Check the level on the Playback page.`);
   } catch (error) {
+    if (lastInputGain != null) select.value = lastInputGain;
     set('input-gain-note', 'textContent', error.message || 'Input gain request failed.');
   } finally {
     inputBusy = false;
+    ++inputVersion;
     select.disabled = false;
   }
 }
 $('input-gain')?.addEventListener('change', () => sendInput(Number($('input-gain').value)));
-if ($('input-gain')) { refreshInput(); setInterval(refreshInput, 5000); }
+if ($('input-gain')) { refreshInput(); poll(refreshInput, 5000); }
 // System page: facts from four read-only endpoints, rendered as text. Numbers get units; nothing is interpreted.
 const kb = (bytes) => (bytes == null ? '?' : `${(bytes / 1024).toFixed(1)} KB`);
 const seconds = (us) => {
@@ -256,7 +287,9 @@ function renderSystem(metrics, ota, input) {
   set('system-faults', 'textContent', c.queue_overflows != null
     ? `${c.queue_overflows} queue overflows · ${c.software_dropped_frames} dropped · ${c.read_errors} read errors · ${c.restarts} restarts · ${c.discontinuities} discontinuities`
     : '?');
-  set('system-encoder', 'textContent', e.encoded_frames != null ? `${e.encoded_frames} frames this window · ${e.resets} resets · worst block ${(e.encode_max_us / 1000).toFixed(1)} ms` : '?');
+  set('system-encoder', 'textContent', e.encoded_frames != null
+    ? `${e.encoded_frames} frames this window · ${e.resets} resets · worst block ${(e.encode_max_us / 1000).toFixed(1)} ms`
+    : e.kind ? `${words(e.kind)}${e.reason ? `: ${words(e.reason)}` : ''}` : '?');
   const listeners = $('system-listeners');
   if (listeners) {
     listeners.replaceChildren(...(m.listeners || []).map((l, i) => {
@@ -277,8 +310,9 @@ const words = (word) => (word == null ? 'none' : String(word).replaceAll('_', ' 
 let resumeSent = false;
 function renderHealth(h) {
   const safe = h?.mode === 'safe';
-  set('system-sign', 'className', h && !safe ? 'sign small' : 'sign small fault');
-  set('system-sign-word', 'textContent', !h ? 'No answer' : safe ? 'Safe mode' : h.mode === 'setup' ? 'Waiting for setup' : 'In service');
+  const degraded = h?.mode === 'normal' && (h.capture !== 'ok' || h.encoder !== 'healthy' || h.network !== 'up');
+  set('system-sign', 'className', h && !safe && !degraded ? 'sign small' : 'sign small fault');
+  set('system-sign-word', 'textContent', !h ? 'No answer' : safe ? 'Safe mode' : h.mode === 'setup' ? 'Waiting for setup' : degraded ? 'Degraded' : 'In service');
   set('system-safe', 'hidden', !safe);
   set('system-safe-reason', 'textContent', safe
     ? `Normal operation stopped after ${h.consecutive_failures} failed boots in a row. Last failure: ${words(h.last_failure)}; last reset: ${words(h.last_reset)}. Capture, the stream and Sonos are off; updates still work. The board tries normal operation again after 30 minutes, or now with Resume.`
@@ -316,29 +350,55 @@ async function sendResume() {
   }
 }
 $('system-resume')?.addEventListener('click', sendResume);
+let systemSeq = 0;
+let systemUnreachable = false;
 async function refreshSystem() {
+  const seq = ++systemSeq;
   const get = async (url) => {
     const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(4000) });
     if (!response.ok) throw new Error(url);
     return response.json();
   };
   try {
-    const [metrics, ota, input, health] = await Promise.all(['/api/metrics', '/api/ota', '/api/input', '/api/health'].map((url) => get(url).catch(() => null)));
+    // Poll sequentially so /system uses one socket at a time against httpd's single worker,
+    // and skip endpoints that do not exist in safe mode.
+    const health = await get('/api/health').catch(() => null);
+    if (seq !== systemSeq) return;
     renderHealth(health);
+    const ota = await get('/api/ota').catch(() => null);
+    const safe = health?.mode === 'safe';
+    const metrics = safe ? null : await get('/api/metrics').catch(() => null);
+    const input = safe ? null : await get('/api/input').catch(() => null);
+    if (seq !== systemSeq) return;
     // Safe mode serves no metrics: the page still shows health and the update slot.
-    if (!metrics && health?.mode !== 'safe') throw new Error('/api/metrics');
+    if (!metrics && !safe) throw new Error('/api/metrics');
     renderSystem(metrics, ota, input);
     set('system-status', 'textContent', `updated ${new Date().toLocaleTimeString()}`);
+    if (systemUnreachable) {
+      systemUnreachable = false;
+      set('system-alert', 'textContent', 'board reconnected');
+    } else {
+      set('system-alert', 'textContent', '');
+    }
   } catch (error) {
-    set('system-status', 'textContent', 'board unreachable, retrying…');
+    if (seq === systemSeq) {
+      systemUnreachable = true;
+      set('system-status', 'textContent', 'board unreachable, retrying…');
+      set('system-alert', 'textContent', 'board unreachable, retrying…');
+    }
   }
 }
-if ($('system-image')) { refreshSystem(); setInterval(refreshSystem, 5000); }
+if ($('system-image')) { refreshSystem(); poll(refreshSystem, 5000); }
 // The URLs come from Shazam's response: only https ones reach src or href, so no javascript: links.
 const https = (u) => typeof u === 'string' && /^https:\/\//.test(u);
+let stateSeq = 0;
 async function refresh() {
+  const seq = ++stateSeq;
   try {
-    const s = await (await fetch('/api/state', { cache: 'no-store', signal: AbortSignal.timeout(2500) })).json();
+    const response = await fetch('/api/state', { cache: 'no-store', signal: AbortSignal.timeout(2500) });
+    if (response.ok === false) throw new Error('/api/state');
+    const s = await response.json();
+    if (seq !== stateSeq) return;
     const paused = s.rate_limited_until ? `, paused until ${s.rate_limited_until}` : '';
     // A board built without Shazam runs no listen policy: its state and the idle line would mislead.
     const off = s.shazam_enabled === false;
@@ -353,6 +413,7 @@ async function refresh() {
     stage('in', lineLive ? 'live' : 'ready', lineLive ? 'Audio' : 'Quiet', 'the 3.5 mm jack');
     renderStream();
     const n = s.now;
+    set('song-section', 'hidden', off);
     $('now').hidden = !n;
     $('idle').hidden = Boolean(n) || off;
     const history = $('history-section');
@@ -371,6 +432,7 @@ async function refresh() {
       return li;
     }));
   } catch (e) {
+    if (seq !== stateSeq) return;
     $('status').textContent = 'board unreachable, retrying…';
     set('sign', 'className', 'sign fault');
     set('sign-word', 'textContent', 'No answer');
@@ -390,9 +452,11 @@ async function refreshStreamHealth() {
 }
 if ($('status')) {
   refresh();
-  setInterval(refresh, 3000);
+  poll(refresh, 3000);
   refreshStreamHealth();
-  setInterval(refreshStreamHealth, 9000);
+  poll(refreshStreamHealth, 9000);
 }
-refreshSonos();
-setInterval(refreshSonos, 3000);
+if ($('sonos-status') || $('sonos-format')) {
+  refreshSonos();
+  poll(refreshSonos, 3000);
+}

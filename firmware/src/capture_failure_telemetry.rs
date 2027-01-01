@@ -22,8 +22,9 @@ impl Counter {
     }
 
     fn snapshot(&self) -> FailureSample {
+        // Acquire pairs with Release in observe_restart_result so the first failure's code is visible.
         FailureSample {
-            failures_total: self.failures.load(Ordering::Relaxed),
+            failures_total: self.failures.load(Ordering::Acquire),
             sampled_error_code: self.sampled_error_code.load(Ordering::Relaxed),
         }
     }
@@ -49,7 +50,7 @@ impl Handoff {
                 FailureKind::RecoveryRestart => &self.recovery_restart,
             };
             counter.sampled_error_code.store(code, Ordering::Relaxed);
-            counter.failures.fetch_add(1, Ordering::Relaxed);
+            counter.failures.fetch_add(1, Ordering::Release);
         }
     }
 

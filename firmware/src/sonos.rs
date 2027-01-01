@@ -93,26 +93,32 @@ impl QueuedCommand {
     }
 }
 
+struct CommandSender {
+    channel: std::sync::mpsc::SyncSender<QueuedCommand>,
+    generation: u64,
+    // Shared cancellation visibility for Capacity/stream_runtime; never held across I/O.
+    token: std::sync::Arc<std::sync::Mutex<bool>>,
+    // Private send-serialization gate for run_if_current; may span one bounded UPnP call.
+    send_gate: std::sync::Arc<std::sync::Mutex<bool>>,
+}
+
 struct Commands {
     network: Network,
-    sender: std::sync::Mutex<(
-        std::sync::mpsc::SyncSender<QueuedCommand>,
-        u64,
-        std::sync::Arc<std::sync::Mutex<bool>>,
-    )>,
+    sender: std::sync::Mutex<CommandSender>,
 }
 
 impl Commands {
     fn new(network: Network) -> (Self, std::sync::mpsc::Receiver<QueuedCommand>) {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        let (channel, receiver) = std::sync::mpsc::sync_channel(4);
         (
             Self {
                 network,
-                sender: std::sync::Mutex::new((
-                    sender,
-                    0,
-                    std::sync::Arc::new(std::sync::Mutex::new(true)),
-                )),
+                sender: std::sync::Mutex::new(CommandSender {
+                    channel,
+                    generation: 0,
+                    token: std::sync::Arc::new(std::sync::Mutex::new(true)),
+                    send_gate: std::sync::Arc::new(std::sync::Mutex::new(true)),
+                }),
             },
             receiver,
         )
@@ -129,14 +135,14 @@ impl Commands {
         );
         let generation = if cancels {
             sender
-                .1
+                .generation
                 .checked_add(1)
                 .ok_or(Refusal::GenerationExhausted)?
         } else {
-            sender.1
+            sender.generation
         };
         sender
-            .0
+            .channel
             .try_send(QueuedCommand {
                 command,
                 generation,
@@ -147,10 +153,13 @@ impl Commands {
                 std::sync::mpsc::TrySendError::Disconnected(_) => Refusal::WorkerUnavailable,
             })?;
         if cancels {
-            *sender.2.lock().unwrap() = false;
-            sender.2 = std::sync::Arc::new(std::sync::Mutex::new(true));
+            // Wait for any already-started run_if_current send before revoking the generation.
+            *sender.send_gate.lock().unwrap() = false;
+            *sender.token.lock().unwrap() = false;
+            sender.token = std::sync::Arc::new(std::sync::Mutex::new(true));
+            sender.send_gate = std::sync::Arc::new(std::sync::Mutex::new(true));
         }
-        sender.1 = generation;
+        sender.generation = generation;
         Ok(())
     }
 
@@ -159,20 +168,32 @@ impl Commands {
         generation: u64,
     ) -> Result<std::sync::Arc<std::sync::Mutex<bool>>, &'static str> {
         let sender = self.sender.lock().unwrap();
-        if sender.1 != generation {
+        if sender.generation != generation {
             return Err("Sonos Play cancelled");
         }
-        Ok(sender.2.clone())
+        Ok(sender.token.clone())
+    }
+
+    fn send_gate(
+        &self,
+        generation: u64,
+    ) -> Result<std::sync::Arc<std::sync::Mutex<bool>>, &'static str> {
+        let sender = self.sender.lock().unwrap();
+        if sender.generation != generation {
+            return Err("Sonos Play cancelled");
+        }
+        Ok(sender.send_gate.clone())
     }
 
     /// Serializes one bounded final send with acceptance of commands that cancel Play.
+    /// Uses the private send gate so stream admission and active listeners never block on UPnP I/O.
     fn run_if_current<T>(
         &self,
         generation: u64,
         operation: impl FnOnce() -> T,
     ) -> Result<T, &'static str> {
-        let token = self.token(generation)?;
-        let permit = token.lock().unwrap();
+        let gate = self.send_gate(generation)?;
+        let permit = gate.lock().unwrap();
         if !*permit {
             return Err("Sonos Play cancelled");
         }
@@ -180,7 +201,7 @@ impl Commands {
     }
 
     fn is_current(&self, generation: u64) -> bool {
-        self.sender.lock().unwrap().1 == generation
+        self.sender.lock().unwrap().generation == generation
     }
 }
 
@@ -852,6 +873,7 @@ impl ControlObservation<'_> {
                 }
                 if state == State::Stopped {
                     status.active_player_id = None;
+                    status.last_error = None;
                 }
             },
         )?;
@@ -877,6 +899,26 @@ fn revoke_cancelled_play(
     }
     *state = State::Stopped;
     true
+}
+
+/// Merges newly resolved leader(s) into the existing room list without dropping other discovered
+/// rooms when an early-match Play or retry lookup returns as soon as the target speaker answers.
+/// Players explicitly reported as non-leaders are removed so `status.groups` stays leader-only,
+/// matching `Command::Discover`, while unmentioned rooms remain available.
+#[cfg_attr(not(target_os = "espidf"), allow(dead_code))]
+fn merge_discovered_leaders(current: &mut Vec<DiscoveryGroup>, discovered: Vec<DiscoveryGroup>) {
+    for group in discovered {
+        if group.is_leader {
+            if let Some(existing) = current.iter_mut().find(|g| g.player_id == group.player_id) {
+                *existing = group;
+            } else {
+                current.push(group);
+            }
+        } else {
+            current.retain(|g| g.player_id != group.player_id);
+        }
+    }
+    current.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 #[cfg(target_os = "espidf")]
@@ -1087,20 +1129,30 @@ mod device {
 
     fn discover(
         selected: Option<&str>,
+        early_match: bool,
         network: &Network,
         lease: Lease,
     ) -> Result<Vec<DiscoveryGroup>> {
+        const M_SEARCH: &[u8] = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:smartspeaker-audio:service:SpeakerGroup:1\r\n\r\n";
+        let multicast = (Ipv4Addr::new(239, 255, 255, 250), 1900);
         let socket = with_network(network, lease, || UdpSocket::bind((lease.address, 0)))
             .map_err(|error| anyhow!(error))??;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         socket.set_write_timeout(Some(Duration::from_millis(200)))?;
         socket.set_multicast_ttl_v4(2)?;
-        with_network(network, lease, || socket.send_to(b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:smartspeaker-audio:service:SpeakerGroup:1\r\n\r\n", (Ipv4Addr::new(239,255,255,250), 1900))).map_err(|error| anyhow!(error))??;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        with_network(network, lease, || socket.send_to(M_SEARCH, multicast))
+            .map_err(|error| anyhow!(error))??;
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(3);
+        let mut resent = false;
         // The extra byte detects truncated oversized packets instead of accepting their prefix.
         let mut packet = [0u8; protocol::MAX_DISCOVERY_BYTES + 1];
         let mut groups: Vec<DiscoveryGroup> = Vec::new();
         while Instant::now() < deadline {
+            if !resent && started.elapsed() >= Duration::from_secs(1) {
+                resent = true;
+                let _ = with_network(network, lease, || socket.send_to(M_SEARCH, multicast));
+            }
             match with_network(network, lease, || socket.recv_from(&mut packet))
                 .map_err(|error| anyhow!(error))?
             {
@@ -1108,18 +1160,26 @@ mod device {
                     if let Ok(Some(group)) =
                         protocol::parse_advertisement(&packet[..len], *peer.ip())
                     {
-                        if !group.is_leader && Some(group.player_id.as_str()) != selected {
+                        let is_selected = Some(group.player_id.as_str()) == selected;
+                        if !group.is_leader && !is_selected {
                             continue;
                         }
                         if let Some(existing) =
                             groups.iter_mut().find(|g| g.player_id == group.player_id)
                         {
                             *existing = group;
-                        } else if (group.is_leader
-                            && groups.iter().filter(|g| g.is_leader).count() < 16)
-                            || (!group.is_leader && Some(group.player_id.as_str()) == selected)
+                        } else if is_selected
+                            || (group.is_leader
+                                && groups.iter().filter(|g| g.is_leader).count() < 16)
                         {
                             groups.push(group);
+                        }
+                        if early_match {
+                            if let Some(player) = selected {
+                                if resolve_group(&groups, player).is_some() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -1235,28 +1295,32 @@ mod device {
                         }
                     }
                 }
-                // A due retry waits for a LAN address; taking it leaves the session Idle.
-                if let Some((lease, retry)) = self.network.lease().and_then(|lease| {
-                    self.session
-                        .due_retry(Instant::now())
-                        .map(|retry| (lease, retry))
-                }) {
-                    match self
-                        .resolve(&retry.player, lease)
-                        .and_then(|group| self.connect(group, lease))
-                    {
-                        Ok(()) => {
-                            // Reconnect observes status only. It never creates/reclaims an intent.
-                            self.status.lock().unwrap().state = State::Stopped;
-                            log::info!(
-                                "sonos: reconnected for observation; playback remains stopped"
-                            );
-                        }
-                        Err(error) => {
-                            // connect() installs a client only on success, so the session is Idle.
-                            self.status.lock().unwrap().last_error =
-                                Some(format!("Reconnect: {error}"));
-                            self.session = Session::retry_later(retry, Instant::now());
+                // A due retry waits for a LAN address and requires Sonos control to be enabled.
+                if self.status.lock().unwrap().config.enabled {
+                    if let Some((lease, retry)) = self.network.lease().and_then(|lease| {
+                        self.session
+                            .due_retry(Instant::now())
+                            .map(|retry| (lease, retry))
+                    }) {
+                        match self
+                            .resolve(&retry.player, lease)
+                            .and_then(|group| self.connect(group, lease))
+                        {
+                            Ok(()) => {
+                                // Reconnect observes status only. It never creates/reclaims an intent.
+                                let mut status = self.status.lock().unwrap();
+                                status.state = State::Stopped;
+                                status.last_error = None;
+                                log::info!(
+                                    "sonos: reconnected for observation; playback remains stopped"
+                                );
+                            }
+                            Err(error) => {
+                                // connect() installs a client only on success, so the session is Idle.
+                                self.status.lock().unwrap().last_error =
+                                    Some(format!("Reconnect: {error}"));
+                                self.session = Session::retry_later(retry, Instant::now());
+                            }
                         }
                     }
                 }
@@ -1269,7 +1333,12 @@ mod device {
                 .lease()
                 .is_some_and(|lease| !self.network.is_current(lease))
             {
-                self.fail(anyhow!("Sonos network changed"));
+                if matches!(self.session, Session::Connected { .. }) {
+                    // Idle stopped observation client: drop quietly instead of entering Error.
+                    self.session = Session::Idle;
+                } else {
+                    self.fail(anyhow!("Sonos network changed"));
+                }
             }
         }
 
@@ -1302,6 +1371,7 @@ mod device {
                     let selected = self.status.lock().unwrap().config.player_id.clone();
                     let result = discover(
                         selected.as_deref(),
+                        false,
                         &self.network,
                         lease.context("Wi-Fi has no LAN address")?,
                     );
@@ -1314,10 +1384,12 @@ mod device {
                     }
                 }
                 Command::Select(player) => {
-                    self.stop()?;
+                    let stop_result = self.stop();
+                    // Persist the chosen destination even if stopping an unreachable old speaker failed.
                     let mut config = self.status.lock().unwrap().config.clone();
                     config.player_id = Some(player);
                     self.save(config)?;
+                    stop_result?;
                 }
                 Command::SetAutoplay(enabled) => {
                     let mut config = self.status.lock().unwrap().config.clone();
@@ -1332,6 +1404,10 @@ mod device {
                     if !enabled {
                         self.policy
                             .update(self.now(), protocol::AutoplayEvent::Enabled(false));
+                        // Best-effort checked UPnP Stop so disabling never orphans Session::Owned.
+                        if let Err(error) = self.stop() {
+                            log::warn!("sonos: stop on disable failed: {error:#}");
+                        }
                     }
                 }
                 Command::SetFormat(format) => {
@@ -1344,7 +1420,10 @@ mod device {
                     );
                     config.output_format = format;
                     self.save(config)?;
-                    if self.status.lock().unwrap().state == State::Stopped {
+                    if matches!(
+                        self.status.lock().unwrap().state,
+                        State::Stopped | State::Error
+                    ) {
                         crate::stream::select_format(
                             format,
                             false,
@@ -1370,10 +1449,10 @@ mod device {
         }
 
         fn resolve(&mut self, player: &str, lease: Lease) -> Result<DiscoveryGroup> {
-            let groups = discover(Some(player), &self.network, lease)?;
+            let groups = discover(Some(player), true, &self.network, lease)?;
             let group = resolve_group(&groups, player);
-            self.status.lock().unwrap().groups =
-                groups.into_iter().filter(|g| g.is_leader).collect();
+            // Reserve full list replacement for Command::Discover; Play/retry stops on first match.
+            merge_discovered_leaders(&mut self.status.lock().unwrap().groups, groups);
             group.ok_or_else(|| anyhow!("Selected player's current group leader is unavailable"))
         }
 
@@ -1550,6 +1629,8 @@ mod device {
                 .map_err(|error| anyhow!(error))??;
             self.policy
                 .update(self.now(), protocol::AutoplayEvent::OwnershipAcquired);
+            // Give the speaker a full poll interval to transition out of STOPPED after Play.
+            self.poll_at = Instant::now() + Duration::from_secs(1);
             self.status.lock().unwrap().state = State::Buffering;
             self.status.lock().unwrap().last_error = None;
             cleanup.armed = false;
@@ -2696,6 +2777,109 @@ mod send_cancellation_tests {
         acceptance.recv_timeout(Duration::from_secs(1)).unwrap();
         stop.join().unwrap();
         assert!(commands.run_if_current(play.generation, || ()).is_err());
+    }
+
+    #[test]
+    fn stream_admission_and_slot_revoked_do_not_block_during_in_flight_send() {
+        use esp_shazam_core::stream_buffer::OutputFormat;
+        use esp_shazam_core::stream_wait::{Capacity, Slot};
+        let network = network_tests::ready_network();
+        let (commands, receiver) = Commands::new(network.clone());
+        let commands = Arc::new(commands);
+        commands.submit(Command::Play).unwrap();
+        let play = receiver.recv().unwrap();
+        let queue = Queue::new(network.clone());
+        let lease = network.lease().unwrap();
+        let peer = "192.0.2.20".parse().unwrap();
+        let diagnostic = Slot::take(&queue.capacity, 2).unwrap();
+        let intent = queue
+            .capacity
+            .reserve(
+                peer,
+                network,
+                lease,
+                commands.token(play.generation).unwrap(),
+                OutputFormat::Flac,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap();
+        let (started, running) = mpsc::channel();
+        let (finish, finishing) = mpsc::channel();
+        let sending = commands.clone();
+        let send_thread = std::thread::spawn(move || {
+            sending.run_if_current(play.generation, || {
+                started.send(()).unwrap();
+                finishing.recv_timeout(Duration::from_secs(2)).unwrap();
+            })
+        });
+        running.recv_timeout(Duration::from_secs(1)).unwrap();
+        // While UPnP send is blocked inside run_if_current, both active listeners and Sonos
+        // port-8000 admission must proceed immediately without blocking.
+        assert!(!diagnostic.revoked());
+        let sonos_slot = Capacity::admit(
+            &queue.capacity,
+            intent,
+            peer,
+            lease.generation,
+            OutputFormat::Flac,
+            None,
+        )
+        .expect("Sonos admission must not deadlock while run_if_current holds send_gate");
+        assert!(!sonos_slot.revoked());
+        finish.send(()).unwrap();
+        send_thread.join().unwrap().unwrap();
+        drop((sonos_slot, diagnostic));
+    }
+
+    #[test]
+    fn resolve_merges_early_match_without_dropping_other_discovered_rooms() {
+        use std::net::Ipv4Addr;
+        let room_a = DiscoveryGroup {
+            player_id: "RINCON_A".into(),
+            group_id: "RINCON_A:1".into(),
+            name: "Living Room".into(),
+            household_id: "Sonos_TEST".into(),
+            host: Ipv4Addr::new(192, 0, 2, 10),
+            is_leader: true,
+        };
+        let room_b = DiscoveryGroup {
+            player_id: "RINCON_B".into(),
+            group_id: "RINCON_B:1".into(),
+            name: "Office".into(),
+            household_id: "Sonos_TEST".into(),
+            host: Ipv4Addr::new(192, 0, 2, 11),
+            is_leader: true,
+        };
+        let room_c = DiscoveryGroup {
+            player_id: "RINCON_C".into(),
+            group_id: "RINCON_C:1".into(),
+            name: "Kitchen".into(),
+            household_id: "Sonos_TEST".into(),
+            host: Ipv4Addr::new(192, 0, 2, 12),
+            is_leader: true,
+        };
+        let mut groups = vec![room_c.clone(), room_a.clone(), room_b.clone()];
+        // Early-match Play/retry returns only room A (with updated host) because A replied first.
+        let updated_a = DiscoveryGroup {
+            host: Ipv4Addr::new(192, 0, 2, 20),
+            ..room_a
+        };
+        merge_discovered_leaders(&mut groups, vec![updated_a.clone()]);
+        assert_eq!(
+            groups,
+            vec![room_c.clone(), updated_a.clone(), room_b.clone()]
+        );
+
+        // If A regroups to follow B, discovery reports A as a non-leader and B as its leader:
+        // A's stale leader entry is removed while unmentioned room C stays in the list.
+        let follower_a = DiscoveryGroup {
+            group_id: room_b.group_id.clone(),
+            is_leader: false,
+            ..updated_a
+        };
+        merge_discovered_leaders(&mut groups, vec![follower_a, room_b.clone()]);
+        assert_eq!(groups, vec![room_c, room_b]);
     }
 }
 

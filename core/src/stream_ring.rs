@@ -3,9 +3,15 @@
 #[cfg(all(feature = "capture-loom", target_os = "espidf"))]
 compile_error!("capture-loom is host-only");
 #[cfg(feature = "capture-loom")]
-use loom::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+use loom::sync::atomic::{
+    fence, AtomicI32, AtomicU32,
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
+};
 #[cfg(not(feature = "capture-loom"))]
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{
+    fence, AtomicI32, AtomicU32,
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
+};
 #[derive(Debug)]
 /// Fixed shared history. Only its unique CaptureBuffer can publish or reset it.
 /// Readers own their cursors and scratch buffers; no reader holds producer state.
@@ -280,7 +286,9 @@ impl StreamRing {
     ) -> Result<RawRead, ReadError> {
         let before = self.snapshot()?;
         let lag = self.lag(before, *cursor)?;
-        let offset = (cursor.0 % self.block_frames as u64) as usize;
+        let block_frames = self.block_frames as u64;
+        let block = cursor.0 / block_frames;
+        let offset = (cursor.0 - block * block_frames) as usize;
         let frames = lag.min((out.len() / 2).min(self.block_frames - offset) as u64) as usize;
         if frames == 0 {
             return Ok(RawRead {
@@ -288,21 +296,24 @@ impl StreamRing {
                 receipt: None,
             });
         }
-        let slot = ((cursor.0 / self.block_frames as u64) % self.stamps.len() as u64) as usize;
+        let slot = (block % self.stamps.len() as u64) as usize;
         let stamp = self.stamps[slot].load(SeqCst);
         if stamp & 1 != 0 {
             return Err(ReadError::Retry);
         }
         let base = 2 * (slot * self.block_frames + offset);
+        // Relaxed payload loads avoid ~96k/s Xtensa MEMW stalls on PSRAM; the SeqCst stamp load
+        // before and Acquire fence + SeqCst stamp validation after enforce seqlock coherence.
         for (index, sample) in out[..2 * frames].iter_mut().enumerate() {
-            *sample = self.samples[base + index].load(SeqCst);
+            *sample = self.samples[base + index].load(Relaxed);
             copied(index);
         }
         let timing = 2 * self.capacity + 4 * slot;
-        let oldest_accepted_us = self.samples[timing].load(SeqCst) as u32 as u64
-            | ((self.samples[timing + 1].load(SeqCst) as u32 as u64) << 32);
-        let committed_at_us = self.samples[timing + 2].load(SeqCst) as u32 as u64
-            | ((self.samples[timing + 3].load(SeqCst) as u32 as u64) << 32);
+        let oldest_accepted_us = self.samples[timing].load(Relaxed) as u32 as u64
+            | ((self.samples[timing + 1].load(Relaxed) as u32 as u64) << 32);
+        let committed_at_us = self.samples[timing + 2].load(Relaxed) as u32 as u64
+            | ((self.samples[timing + 3].load(Relaxed) as u32 as u64) << 32);
+        fence(Acquire);
         let unchanged = self.stamps[slot].load(SeqCst) == stamp;
         let after = self.snapshot()?;
         self.lag(after, *cursor)?;
@@ -344,9 +355,13 @@ impl StreamRing {
         if let Some(block) = block {
             let slot = ((head / self.block_frames as u64 - 1) % self.stamps.len() as u64) as usize;
             self.stamps[slot].store(sequence - 1, SeqCst);
+            // Pair with the reader's Acquire fence so relaxed payload stores cannot be observed
+            // before the odd busy stamp.
+            fence(Release);
             let base = 2 * slot * self.block_frames;
+            // Relaxed payload stores are bracketed by the SeqCst odd/even slot stamps.
             for (destination, sample) in self.samples[base..base + block.len()].iter().zip(block) {
-                destination.store(*sample, SeqCst);
+                destination.store(*sample, Relaxed);
             }
             let accepted = oldest_accepted.expect("block timing");
             let committed = commit_clock();
@@ -360,7 +375,7 @@ impl StreamRing {
             .into_iter()
             .enumerate()
             {
-                self.samples[base + word].store(value as i32, SeqCst);
+                self.samples[base + word].store(value as i32, Relaxed);
             }
             self.committed_time_low.store(committed as u32, SeqCst);
             self.committed_time_high

@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include "bitstream.h"
 #include "layer3.h"
 #include "types.h"
 
@@ -41,6 +42,33 @@ int shazam_mp3_encode(void *encoder, int16_t *pcm, unsigned char *output) {
       frame[4] != 0 || (frame[5] & 0x80) != 0) return 2;
   memcpy(output, frame, 960);
   return 0;
+}
+void shazam_mp3_reset(void *encoder) {
+  shine_global_config *config = encoder;
+  if (!config) return;
+  /* Zero mutable per-stream/filter state while preserving precomputed constant tables
+   * (subband.fl, mdct.cos_l, l3loop.steptab, l3loop.steptabi, l3loop.int2idx). */
+  memset(&config->side_info, 0, sizeof(config->side_info));
+  memset(&config->ratio, 0, sizeof(config->ratio));
+  memset(&config->scalefactor, 0, sizeof(config->scalefactor));
+  memset(config->buffer, 0, sizeof(config->buffer));
+  memset(config->pe, 0, sizeof(config->pe));
+  memset(config->l3_enc, 0, sizeof(config->l3_enc));
+  memset(config->l3_sb_sample, 0, sizeof(config->l3_sb_sample));
+  memset(config->mdct_freq, 0, sizeof(config->mdct_freq));
+  memset(config->subband.off, 0, sizeof(config->subband.off));
+  memset(config->subband.x, 0, sizeof(config->subband.x));
+  config->l3loop.xr = NULL;
+  config->l3loop.xrmax = 0;
+  memset(config->l3loop.en_tot, 0, sizeof(config->l3loop.en_tot));
+  memset(config->l3loop.en, 0, sizeof(config->l3loop.en));
+  memset(config->l3loop.xrmaxl, 0, sizeof(config->l3loop.xrmaxl));
+  config->ResvSize = 0;
+  config->ResvMax = 0;
+  config->mpeg.slot_lag = -config->mpeg.frac_slots_per_frame;
+  if (config->mpeg.frac_slots_per_frame == 0)
+    config->mpeg.padding = 0;
+  shine_open_bit_stream(&config->bs, config->bs.data, config->bs.data_size);
 }
 void shazam_mp3_close(void *encoder) {
   shine_close(encoder);

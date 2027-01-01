@@ -1,8 +1,7 @@
 // ABOUTME: Builds Shazam recognize requests and parses their responses.
 // ABOUTME: Mirrors SongRec's communication.rs; callers pass in time, UUIDs and user agent so tests can pin them.
 
-use serde::Serialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
 
 const RECOGNIZE_URL: &str = "https://amp.shazam.com/discovery/v5/en/US/android/-/tag/";
 const RECOGNIZE_QUERY: &str =
@@ -24,14 +23,45 @@ pub struct RequestContext<'a> {
     pub user_agent: &'a str,
 }
 
+#[derive(Serialize)]
+struct Geolocation {
+    altitude: u32,
+    latitude: i32,
+    longitude: i32,
+}
+
+#[derive(Serialize)]
+struct Signature<'a> {
+    samplems: u32,
+    timestamp: u32,
+    uri: &'a str,
+}
+
+#[derive(Serialize)]
+struct RecognizeBody<'a> {
+    geolocation: Geolocation,
+    signature: Signature<'a>,
+    timestamp: u32,
+    timezone: &'static str,
+}
+
 pub fn build_request(signature_uri: &str, sample_ms: u32, ctx: &RequestContext) -> Request {
     let timestamp = ctx.unix_ms as u32; // SongRec truncates the same way
-    let body = json!({
-        "geolocation": {"altitude": 300, "latitude": 45, "longitude": 2},
-        "signature": {"samplems": sample_ms, "timestamp": timestamp, "uri": signature_uri},
-        "timestamp": timestamp,
-        "timezone": "Europe/Paris"
-    });
+    let body = serde_json::to_string(&RecognizeBody {
+        geolocation: Geolocation {
+            altitude: 300,
+            latitude: 45,
+            longitude: 2,
+        },
+        signature: Signature {
+            samplems: sample_ms,
+            timestamp,
+            uri: signature_uri,
+        },
+        timestamp,
+        timezone: "Europe/Paris",
+    })
+    .expect("fixed Shazam request struct always serializes");
     Request {
         url: format!(
             "{RECOGNIZE_URL}{}/{}{RECOGNIZE_QUERY}",
@@ -43,7 +73,7 @@ pub fn build_request(signature_uri: &str, sample_ms: u32, ctx: &RequestContext) 
             ("Content-Language", "en_US".to_string()),
             ("User-Agent", ctx.user_agent.to_string()),
         ],
-        body: body.to_string(),
+        body,
     }
 }
 
@@ -103,29 +133,303 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Minimal typed deserializers so serde skips unused Shazam JSON fields (lyrics, hub actions,
+/// Apple Music metadata) without allocating a full `serde_json::Value` DOM tree in internal RAM.
+#[derive(Deserialize)]
+struct RawImages {
+    #[serde(default, deserialize_with = "opt_string_lossy")]
+    coverart: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawMetadata {
+    #[serde(default, deserialize_with = "opt_string_lossy")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "opt_string_lossy")]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawSection {
+    #[serde(rename = "type", default, deserialize_with = "opt_string_lossy")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "opt_vec_lossy")]
+    metadata: Vec<RawMetadata>,
+}
+
+#[derive(Deserialize)]
+struct RawTrack {
+    #[serde(default, deserialize_with = "opt_string_lossy")]
+    key: Option<String>,
+    #[serde(default, deserialize_with = "opt_string_lossy")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "opt_string_lossy")]
+    subtitle: Option<String>,
+    #[serde(default, deserialize_with = "opt_struct_lossy")]
+    images: Option<RawImages>,
+    #[serde(default, deserialize_with = "opt_string_lossy")]
+    url: Option<String>,
+    #[serde(default, deserialize_with = "opt_vec_lossy")]
+    sections: Vec<RawSection>,
+}
+
+fn opt_string_lossy<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    d.deserialize_any(V)
+}
+
+fn opt_struct_lossy<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    struct V<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+        type Value = Option<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    d.deserialize_any(V(std::marker::PhantomData))
+}
+
+fn opt_vec_lossy<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    struct V<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element::<LossyItem<T>>()? {
+                if let Some(value) = item.0 {
+                    out.push(value);
+                }
+            }
+            Ok(out)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(Vec::new())
+        }
+    }
+    struct LossyItem<T>(Option<T>);
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for LossyItem<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            opt_struct_lossy(d).map(LossyItem)
+        }
+    }
+    d.deserialize_any(V(std::marker::PhantomData))
+}
+
+enum TopLevel {
+    NotAnObject,
+    Object { track: Option<Option<RawTrack>> },
+}
+
+impl<'de> Deserialize<'de> for TopLevel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = TopLevel;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut track = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "track" {
+                        let parsed: Option<RawTrack> = map.next_value_seed(LossyTrackSeed)?;
+                        track = Some(parsed);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(TopLevel::Object { track })
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TopLevel::NotAnObject)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(TopLevel::NotAnObject)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(TopLevel::NotAnObject)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(TopLevel::NotAnObject)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(TopLevel::NotAnObject)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(TopLevel::NotAnObject)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(TopLevel::NotAnObject)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TopLevel::NotAnObject)
+            }
+        }
+        struct LossyTrackSeed;
+        impl<'de> serde::de::DeserializeSeed<'de> for LossyTrackSeed {
+            type Value = Option<RawTrack>;
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> Result<Self::Value, D::Error> {
+                opt_struct_lossy(d)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// `Ok(None)` is a miss: valid JSON object without a `track`.
 pub fn parse_response(body: &[u8]) -> Result<Option<Song>, ParseError> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| ParseError::NotJson)?;
-    let object = value.as_object().ok_or(ParseError::NotAnObject)?;
-    let Some(track) = object.get("track") else {
+    let top: TopLevel = serde_json::from_slice(body).map_err(|_| ParseError::NotJson)?;
+    let TopLevel::Object { track } = top else {
+        return Err(ParseError::NotAnObject);
+    };
+    let Some(track) = track else {
         return Ok(None);
     };
-    let text = |v: &Value| v.as_str().map(str::to_owned);
-    let album = track["sections"]
-        .as_array()
+    let Some(track) = track else {
+        return Err(ParseError::MissingField("track.key"));
+    };
+    let album = track
+        .sections
         .into_iter()
-        .flatten()
-        .filter(|section| section["type"] == "SONG")
-        .flat_map(|section| section["metadata"].as_array().into_iter().flatten())
-        .find(|item| item["title"] == "Album")
-        .and_then(|item| text(&item["text"]));
+        .filter(|section| section.kind.as_deref() == Some("SONG"))
+        .flat_map(|section| section.metadata.into_iter())
+        .find(|item| item.title.as_deref() == Some("Album"))
+        .and_then(|item| item.text);
     Ok(Some(Song {
-        key: text(&track["key"]).ok_or(ParseError::MissingField("track.key"))?,
-        title: text(&track["title"]).ok_or(ParseError::MissingField("track.title"))?,
-        artist: text(&track["subtitle"]).ok_or(ParseError::MissingField("track.subtitle"))?,
+        key: track.key.ok_or(ParseError::MissingField("track.key"))?,
+        title: track.title.ok_or(ParseError::MissingField("track.title"))?,
+        artist: track
+            .subtitle
+            .ok_or(ParseError::MissingField("track.subtitle"))?,
         album,
-        cover_url: text(&track["images"]["coverart"]),
-        shazam_url: text(&track["url"]),
+        cover_url: track.images.and_then(|images| images.coverart),
+        shazam_url: track.url,
     }))
 }
 

@@ -407,6 +407,7 @@ fn observe_link(wifi: &BlockingWifi<EspWifi<'static>>, network: &Network) -> Sna
             .get_ip_info()
             .ok()
             .map(|info| Ipv4Addr::from(info.ip.octets()))
+            .filter(|ip| !ip.is_unspecified())
     } else {
         None
     };

@@ -311,10 +311,17 @@ impl EncoderPump {
                 }
                 return EncoderStep::Stopped(error);
             }
+            // Discard an in-flight block if a health reset was requested during encoding so a
+            // pre-reset frame is never published after ResetRequested.
+            if runtime.health.token().state() == State::ResetRequested {
+                self.source = None;
+                return EncoderStep::Progress;
+            }
             let started = now();
             let mut output = worker.epoch.ring.lock().expect("encoded ring lock");
             let acquired = now();
             if !runtime.health.publication_available() {
+                let _ = output.reset();
                 return EncoderStep::Stopped(io::Error::other("output receipt identity exhausted"));
             }
             let receipt = match output.push(
@@ -326,9 +333,10 @@ impl EncoderPump {
             ) {
                 Ok(receipt) => receipt,
                 Err(_) => {
+                    let _ = output.reset();
                     return EncoderStep::Stopped(io::Error::other(
                         "encoded frame or publication identity invalid",
-                    ))
+                    ));
                 }
             };
             runtime.health.publish(
@@ -576,6 +584,9 @@ impl CompressedListener {
         }
         match &mut self.phase {
             Phase::Admission(admission) => {
+                if epoch.retired() {
+                    return self.end(End::Retired);
+                }
                 let at = now();
                 let allowed = match admission {
                     Admission::Live(wait) => wait.before_attempt(at),

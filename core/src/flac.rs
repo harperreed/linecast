@@ -252,46 +252,48 @@ impl Encoder {
             frames <= self.frames_wanted(),
             "a block is {BLOCK_FRAMES} frames"
         );
-        for channel in 0..CANDIDATE_CHANNELS {
-            // Local copies, so the loop keeps them in registers.
-            let mut previous = self.previous[channel];
-            let mut partial = self.partial[channel];
-            let start = channel.min(1) * BLOCK_FRAMES + self.filled;
-            let column = &mut self.samples[start..start + frames];
-            for (n, (sample, frame)) in
-                (self.filled..).zip(column.iter_mut().zip(interleaved.chunks_exact(CHANNELS)))
-            {
+        // Single pass over `interleaved`: quantize each L/R sample once and compute the side
+        // difference from the quantized pair so every channel honors one quantizer policy.
+        let mut previous = self.previous;
+        let mut partial = self.partial;
+        let (left_col, right_col) = self.samples.split_at_mut(BLOCK_FRAMES);
+        let left_slice = &mut left_col[self.filled..self.filled + frames];
+        let right_slice = &mut right_col[self.filled..self.filled + frames];
+        for (idx, frame) in interleaved.chunks_exact(CHANNELS).enumerate() {
+            let n = self.filled + idx;
+            let left = quantize(frame[0]);
+            let right = quantize(frame[1]);
+            left_slice[idx] = left;
+            right_slice[idx] = right;
+            let values = [left, right, left - right];
+            for (channel, mut difference) in values.into_iter().enumerate() {
                 // The fixed predictor of order k leaves the k-th difference of the samples (RFC
                 // 9639, section 9.2.5), so each order's residual is the difference of the order
                 // below's.
-                let mut difference = if channel == SIDE_CHANNEL {
-                    quantize(frame[0]) - quantize(frame[1])
-                } else {
-                    quantize(frame[channel])
-                };
-                if channel != SIDE_CHANNEL {
-                    *sample = difference;
-                }
-                for (order, sum) in partial.iter_mut().enumerate() {
+                let ch_prev = &mut previous[channel];
+                let ch_partial = &mut partial[channel];
+                for (order, sum) in ch_partial.iter_mut().enumerate() {
                     // The first `order` samples are the predictor's warm-up: they have no residual.
                     if n >= order {
                         *sum += fold(difference);
                     }
                     if order < MAX_FIXED_ORDER {
-                        (previous[order], difference) = (difference, difference - previous[order]);
+                        (ch_prev[order], difference) = (difference, difference - ch_prev[order]);
                     }
                 }
-                if (n + 1) % SUM_FRAMES == 0 {
-                    let partition = n / PARTITION_FRAMES;
-                    for (order, sum) in partial.iter_mut().enumerate() {
+            }
+            if (n + 1).is_multiple_of(SUM_FRAMES) {
+                let partition = n / PARTITION_FRAMES;
+                for (channel, ch_partial) in partial.iter_mut().enumerate() {
+                    for (order, sum) in ch_partial.iter_mut().enumerate() {
                         self.sums[row(channel, order) + partition] += u64::from(*sum);
                         *sum = 0;
                     }
                 }
             }
-            self.previous[channel] = previous;
-            self.partial[channel] = partial;
         }
+        self.previous = previous;
+        self.partial = partial;
         self.filled += frames;
     }
 

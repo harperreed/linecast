@@ -220,3 +220,74 @@ impl Setting {
         }
     }
 }
+
+/// Tracks continuous network-generation + 1 Hz supervisor health before validating a pending OTA slot.
+#[derive(Debug, Default)]
+pub struct ValidationGate {
+    up_since: Option<(u32, std::time::Duration)>,
+}
+
+impl ValidationGate {
+    pub const fn new() -> Self {
+        Self { up_since: None }
+    }
+
+    /// Returns true only when `network_up && healthy`, the same `network_generation` has held for
+    /// `required_s` seconds, and the 1 Hz supervisor's `healthy_for_s` has reached `required_s`
+    /// (so any capture/encoder interruption between 5 s polls restarts the healthy wait).
+    pub fn observe(
+        &mut self,
+        now: std::time::Duration,
+        network_up: bool,
+        network_generation: u32,
+        healthy: bool,
+        healthy_for_s: u32,
+        required_s: u32,
+    ) -> bool {
+        if !network_up || !healthy {
+            self.up_since = None;
+            return false;
+        }
+        let (_, since) = match self.up_since {
+            Some((generation, since)) if generation == network_generation => (generation, since),
+            _ => {
+                self.up_since = Some((network_generation, now));
+                (network_generation, now)
+            }
+        };
+        now.saturating_sub(since) >= std::time::Duration::from_secs(u64::from(required_s))
+            && healthy_for_s >= required_s
+    }
+}
+
+#[cfg(test)]
+mod validation_gate_tests {
+    use super::ValidationGate;
+    use std::time::Duration;
+
+    #[test]
+    fn interruption_between_five_second_polls_blocks_validation_until_sixty_new_healthy_seconds() {
+        let mut gate = ValidationGate::new();
+        let s = Duration::from_secs;
+        // Healthy starting at 5 s on generation 1.
+        assert!(!gate.observe(s(5), true, 1, true, 5, 60));
+        // Poll at 60 s: 55 s elapsed, still below 60 s.
+        assert!(!gate.observe(s(60), true, 1, true, 55, 60));
+        // Encoder recovers at 62 s and is healthy again at 64 s, resetting supervisor HEALTHY_FOR_S;
+        // by the 65 s poll only 1 healthy second has accrued even though network generation stayed 1.
+        assert!(!gate.observe(s(65), true, 1, true, 1, 60));
+        assert!(!gate.observe(s(123), true, 1, true, 59, 60));
+        assert!(gate.observe(s(124), true, 1, true, 60, 60));
+    }
+
+    #[test]
+    fn network_generation_change_restarts_wait_even_when_supervisor_reports_sixty_healthy_seconds()
+    {
+        let mut gate = ValidationGate::new();
+        let s = Duration::from_secs;
+        assert!(!gate.observe(s(5), true, 1, true, 60, 60));
+        assert!(!gate.observe(s(60), true, 2, true, 60, 60));
+        assert!(!gate.observe(s(119), true, 2, true, 60, 60));
+        assert!(gate.observe(s(120), true, 2, true, 60, 60));
+    }
+}

@@ -108,7 +108,7 @@ impl Policy {
         if !self.loud {
             self.loud_since_ms = None;
             let quiet_since = *self.quiet_since_ms.get_or_insert(now_ms);
-            if has_now && now_ms - quiet_since >= self.cfg.clear_after_quiet_ms {
+            if has_now && now_ms.saturating_sub(quiet_since) >= self.cfg.clear_after_quiet_ms {
                 return Decision::ClearNow;
             }
             return Decision::Idle;
@@ -118,7 +118,7 @@ impl Policy {
             // Quiet to loud is a fresh start: the first ask waits a full search interval of sound.
             self.loud_since_ms = Some(now_ms);
             self.misses = 0;
-            self.next_ask_ms = Some(now_ms + self.cfg.search_interval_ms);
+            self.next_ask_ms = Some(now_ms.saturating_add(self.cfg.search_interval_ms));
         }
         if self.in_flight || !clock_synced || self.rate_limited_until(now_ms).is_some() {
             return Decision::Idle;
@@ -149,7 +149,7 @@ impl Policy {
         match outcome {
             Outcome::Match(song) => {
                 self.misses = 0;
-                self.next_ask_ms = Some(now_ms + self.cfg.recheck_interval_ms);
+                self.next_ask_ms = Some(now_ms.saturating_add(self.cfg.recheck_interval_ms));
                 if current_key == Some(song.key.as_str()) {
                     Change::Keep
                 } else {
@@ -159,19 +159,19 @@ impl Policy {
             Outcome::Miss => {
                 self.misses += 1;
                 if current_key.is_none() {
-                    self.next_ask_ms = Some(now_ms + self.search_wait_ms());
+                    self.next_ask_ms = Some(now_ms.saturating_add(self.search_wait_ms()));
                     Change::Keep
                 } else if self.misses >= self.cfg.clear_after_misses {
                     self.misses = 0;
-                    self.next_ask_ms = Some(now_ms + self.cfg.search_interval_ms);
+                    self.next_ask_ms = Some(now_ms.saturating_add(self.cfg.search_interval_ms));
                     Change::ClearNow
                 } else {
-                    self.next_ask_ms = Some(now_ms + self.cfg.recheck_interval_ms);
+                    self.next_ask_ms = Some(now_ms.saturating_add(self.cfg.recheck_interval_ms));
                     Change::Keep
                 }
             }
             Outcome::RateLimited => {
-                let until = now_ms + self.cfg.rate_limit_backoff_ms;
+                let until = now_ms.saturating_add(self.cfg.rate_limit_backoff_ms);
                 self.rate_limited_until_ms = Some(until);
                 self.next_ask_ms = Some(until);
                 Change::Keep
@@ -182,7 +182,7 @@ impl Policy {
                 } else {
                     self.search_wait_ms()
                 };
-                self.next_ask_ms = Some(now_ms + wait);
+                self.next_ask_ms = Some(now_ms.saturating_add(wait));
                 Change::Keep
             }
         }

@@ -23,24 +23,32 @@
 #define en_scfsi_band_krit 10
 #define xm_scfsi_band_krit 10
 
-static void calc_scfsi(shine_psy_xmin_t *l3_xmin, int ch, int gr,
-                       shine_global_config *config);
+static void calc_scfsi(int ch, int gr, shine_global_config *config);
 static int part2_length(int gr, int ch, shine_global_config *config);
 static int bin_search_StepSize(int desired_rate, int ix[GRANULE_SIZE],
                                gr_info *cod_info, shine_global_config *config);
 static int count_bit(int ix[GRANULE_SIZE], unsigned int start, unsigned int end,
                      unsigned int table);
-static int bigv_bitcount(int ix[GRANULE_SIZE], gr_info *gi);
 static int new_choose_table(int ix[GRANULE_SIZE], unsigned int begin,
-                            unsigned int end);
-static void bigv_tab_select(int ix[GRANULE_SIZE], gr_info *cod_info);
+                            unsigned int end, int *bits);
+static int bigv_tab_select(int ix[GRANULE_SIZE], gr_info *cod_info);
 static void subdivide(gr_info *cod_info, shine_global_config *config);
 static int count1_bitcount(int ix[GRANULE_SIZE], gr_info *cod_info);
 static void calc_runlen(int ix[GRANULE_SIZE], gr_info *cod_info);
-static void calc_xmin(shine_psy_ratio_t *ratio, gr_info *cod_info,
-                      shine_psy_xmin_t *l3_xmin, int gr, int ch);
 static int quantize(int ix[GRANULE_SIZE], int stepsize,
                     shine_global_config *config);
+
+/* Exact integer log2(temp * 2^-21) truncated toward zero for positive 32-bit temp.
+ * Replaces 88 software double log() calls per frame (3,667/s from flash on classic ESP32). */
+static inline int32_t scfsi_log2(int32_t temp) {
+  if (temp <= 0)
+    return 0;
+  unsigned int u = (unsigned int)temp;
+  int floor_log2 = 31 - __builtin_clz(u);
+  if (u >= (1u << 21))
+    return floor_log2 - 21;
+  return (((u & (u - 1u)) == 0) ? floor_log2 : floor_log2 + 1) - 21;
+}
 
 /*
  * shine_inner_loop:
@@ -57,14 +65,20 @@ int shine_inner_loop(int ix[GRANULE_SIZE], int max_bits, gr_info *cod_info,
   if (max_bits < 0)
     cod_info->quantizerStepSize--;
   do {
-    while (quantize(ix, ++cod_info->quantizerStepSize, config) > 8192)
-      ; /* within table range? */
+    while (1) {
+      if (cod_info->quantizerStepSize >= 0) {
+        /* Guard steptabi[stepsize + 127] (128 entries, max stepsize 0). */
+        config->bs.failed = 1;
+        return 0;
+      }
+      if (quantize(ix, ++cod_info->quantizerStepSize, config) <= 8192)
+        break;
+    }
 
-    calc_runlen(ix, cod_info);                     /* rzero,count1,big_values*/
-    bits = c1bits = count1_bitcount(ix, cod_info); /* count1_table selection*/
-    subdivide(cod_info, config);                   /* bigvalues sfb division */
-    bigv_tab_select(ix, cod_info);                 /* codebook selection*/
-    bits += bvbits = bigv_bitcount(ix, cod_info);  /* bit count */
+    calc_runlen(ix, cod_info);                      /* rzero,count1,big_values*/
+    bits = c1bits = count1_bitcount(ix, cod_info);  /* count1_table selection*/
+    subdivide(cod_info, config);                    /* bigvalues sfb division */
+    bits += bvbits = bigv_tab_select(ix, cod_info); /* codebook selection + bit count */
   } while (bits > max_bits);
   return bits;
 }
@@ -79,11 +93,9 @@ int shine_inner_loop(int ix[GRANULE_SIZE], int max_bits, gr_info *cod_info,
 
 int shine_outer_loop(
     int max_bits,
-    shine_psy_xmin_t *l3_xmin, /* the allowed distortion of the scalefactor */
-    int ix[GRANULE_SIZE],      /* vector of quantized values ix(0..575) */
+    int ix[GRANULE_SIZE], /* vector of quantized values ix(0..575) */
     int gr, int ch, shine_global_config *config) {
   int bits, huff_bits;
-  (void)l3_xmin;
   shine_side_info_t *side_info = &config->side_info;
   gr_info *cod_info = &side_info->gr[gr].ch[ch].tt;
 
@@ -104,7 +116,6 @@ int shine_outer_loop(
  * ------------------
  */
 void shine_iteration_loop(shine_global_config *config) {
-  shine_psy_xmin_t l3_xmin;
   gr_info *cod_info;
   int max_bits;
   int ch, gr, i;
@@ -130,10 +141,8 @@ void shine_iteration_loop(shine_global_config *config) {
       cod_info = (gr_info *)&(config->side_info.gr[gr].ch[ch]);
       cod_info->sfb_lmax = SFB_LMAX - 1; /* gr_deco */
 
-      calc_xmin(&config->ratio, cod_info, &l3_xmin, gr, ch);
-
       if (config->mpeg.version == MPEG_I)
-        calc_scfsi(&l3_xmin, ch, gr, config);
+        calc_scfsi(ch, gr, config);
 
       /* calculation of number of available bit( per granule ) */
       max_bits = shine_max_reservoir_bits(&config->pe[ch][gr], config);
@@ -164,7 +173,7 @@ void shine_iteration_loop(shine_global_config *config) {
       /* all spectral values zero ? */
       if (config->l3loop.xrmax)
         cod_info->part2_3_length =
-            shine_outer_loop(max_bits, &l3_xmin, ix, gr, ch, config);
+            shine_outer_loop(max_bits, ix, gr, ch, config);
 
       shine_ResvAdjust(cod_info, config);
       /* One global_gain step multiplies reconstructed coefficients by 2^(1/4). */
@@ -182,8 +191,7 @@ void shine_iteration_loop(shine_global_config *config) {
  * -----------
  * calculation of the scalefactor select information ( scfsi ).
  */
-void calc_scfsi(shine_psy_xmin_t *l3_xmin, int ch, int gr,
-                shine_global_config *config) {
+void calc_scfsi(int ch, int gr, shine_global_config *config) {
   shine_side_info_t *l3_side = &config->side_info;
   /* This is the scfsi_band table from 2.4.2.7 of the IS */
   static const int scfsi_band_long[5] = {0, 6, 11, 16, 21};
@@ -197,46 +205,22 @@ void calc_scfsi(shine_psy_xmin_t *l3_xmin, int ch, int gr,
   const int *scalefac_band_long =
       &shine_scale_fact_band_index[config->mpeg.samplerate_index][0];
 
-  /* note. it goes quite a bit faster if you uncomment the next bit and exit
-     early from scfsi, but you then loose the advantage of common scale factors.
-
-  for(scfsi_band=0;scfsi_band<4;scfsi_band++)
-    l3_side->scfsi[ch][scfsi_band] = 0;
-  return;
-
-  */
-
   config->l3loop.xrmaxl[gr] = config->l3loop.xrmax;
 
   /* the total energy of the granule */
   for (temp = 0, i = GRANULE_SIZE; i--;)
     temp += config->l3loop.xrsq[i] >>
             10; /* a bit of scaling to avoid overflow, (not very good) */
-  if (temp)
-    config->l3loop.en_tot[gr] =
-        log((double)temp * 4.768371584e-7) / LN2; /* 1024 / 0x7fffffff */
-  else
-    config->l3loop.en_tot[gr] = 0;
+  config->l3loop.en_tot[gr] = scfsi_log2(temp);
 
   /* the energy of each scalefactor band, en */
-  /* the allowed distortion of each scalefactor band, xm */
-
   for (sfb = 21; sfb--;) {
     start = scalefac_band_long[sfb];
     end = scalefac_band_long[sfb + 1];
 
     for (temp = 0, i = start; i < end; i++)
       temp += config->l3loop.xrsq[i] >> 10;
-    if (temp)
-      config->l3loop.en[gr][sfb] =
-          log((double)temp * 4.768371584e-7) / LN2; /* 1024 / 0x7fffffff */
-    else
-      config->l3loop.en[gr][sfb] = 0;
-
-    if (l3_xmin->l[gr][ch][sfb])
-      config->l3loop.xm[gr][sfb] = log(l3_xmin->l[gr][ch][sfb]) / LN2;
-    else
-      config->l3loop.xm[gr][sfb] = 0;
+    config->l3loop.en[gr][sfb] = scfsi_log2(temp);
   }
 
   if (gr == 1) {
@@ -258,16 +242,15 @@ void calc_scfsi(shine_psy_xmin_t *l3_xmin, int ch, int gr,
 
     if (condition == 6) {
       for (scfsi_band = 0; scfsi_band < 4; scfsi_band++) {
-        int sum0 = 0, sum1 = 0;
+        int sum0 = 0;
         l3_side->scfsi[ch][scfsi_band] = 0;
         start = scfsi_band_long[scfsi_band];
         end = scfsi_band_long[scfsi_band + 1];
         for (sfb = start; sfb < end; sfb++) {
           sum0 += abs(config->l3loop.en[0][sfb] - config->l3loop.en[1][sfb]);
-          sum1 += abs(config->l3loop.xm[0][sfb] - config->l3loop.xm[1][sfb]);
         }
 
-        if (sum0 < en_scfsi_band_krit && sum1 < xm_scfsi_band_krit) {
+        if (sum0 < en_scfsi_band_krit) {
           l3_side->scfsi[ch][scfsi_band] = 1;
         } else
           l3_side->scfsi[ch][scfsi_band] = 0;
@@ -311,32 +294,8 @@ int part2_length(int gr, int ch, shine_global_config *config) {
 }
 
 /*
- * calc_xmin:
- * ----------
- * Calculate the allowed distortion for each scalefactor band,
- * as determined by the psychoacoustic model.
- * xmin(sb) = ratio(sb) * en(sb) / bw(sb)
+ * calc_xmin removed: Shine has no psychoacoustic model, so l3_xmin was always 0.
  */
-void calc_xmin(shine_psy_ratio_t *ratio, gr_info *cod_info,
-               shine_psy_xmin_t *l3_xmin, int gr, int ch) {
-  int sfb;
-  (void)ratio;
-
-  for (sfb = cod_info->sfb_lmax; sfb--;) {
-    /*  note. xmin will always be zero with no psychoacoustic model
-
-        start = scalefac_band_long[ sfb ];
-        end   = scalefac_band_long[ sfb+1 ];
-        bw = end - start;
-
-        for ( en = 0, l = start; l < end; l++ )
-          en += config->l3loop.xrsq[l];
-
-        l3_xmin->l[gr][ch][sfb] = ratio->l[gr][ch][sfb] * en / bw;
-    */
-    l3_xmin->l[gr][ch][sfb] = 0;
-  }
-}
 
 /*
  * shine_loop_initialise:
@@ -370,7 +329,7 @@ void shine_loop_initialise(shine_global_config *config) {
    */
   for (i = 10000; i--;)
     config->l3loop.int2idx[i] =
-        (int)(sqrt(sqrt((double)i) * (double)i) - 0.0946 + 0.5);
+        (uint16_t)(sqrt(sqrt((double)i) * (double)i) - 0.0946 + 0.5);
 }
 
 /*
@@ -395,7 +354,7 @@ int quantize(int ix[GRANULE_SIZE], int stepsize, shine_global_config *config) {
       /* This calculation is very sensitive. The multiply must round it's
        * result or bad things happen to the quality.
        */
-      ln = mulr(labs(config->l3loop.xr[i]), scalei);
+      ln = mulr(config->l3loop.xrabs[i], scalei);
 
       if (ln < 10000)                       /* ln < 10000 catches most values */
         ix[i] = config->l3loop.int2idx[ln]; /* quick look up method */
@@ -579,45 +538,55 @@ void subdivide(gr_info *cod_info, shine_global_config *config) {
 /*
  * bigv_tab_select:
  * ----------------
- * Function: Select huffman code tables for bigvalues regions
+ * Function: Select huffman code tables for bigvalues regions and return total bit count.
  */
-void bigv_tab_select(int ix[GRANULE_SIZE], gr_info *cod_info) {
+int bigv_tab_select(int ix[GRANULE_SIZE], gr_info *cod_info) {
+  int bits = 0;
+  int region_bits = 0;
   cod_info->table_select[0] = 0;
   cod_info->table_select[1] = 0;
   cod_info->table_select[2] = 0;
 
-  {
-    if (cod_info->address1 > 0)
-      cod_info->table_select[0] = new_choose_table(ix, 0, cod_info->address1);
-
-    if (cod_info->address2 > cod_info->address1)
-      cod_info->table_select[1] =
-          new_choose_table(ix, cod_info->address1, cod_info->address2);
-
-    if (cod_info->big_values << 1 > cod_info->address2)
-      cod_info->table_select[2] =
-          new_choose_table(ix, cod_info->address2, cod_info->big_values << 1);
+  if (cod_info->address1 > 0) {
+    cod_info->table_select[0] =
+        new_choose_table(ix, 0, cod_info->address1, &region_bits);
+    bits += region_bits;
   }
+
+  if (cod_info->address2 > cod_info->address1) {
+    cod_info->table_select[1] = new_choose_table(
+        ix, cod_info->address1, cod_info->address2, &region_bits);
+    bits += region_bits;
+  }
+
+  if (cod_info->big_values << 1 > cod_info->address2) {
+    cod_info->table_select[2] = new_choose_table(
+        ix, cod_info->address2, cod_info->big_values << 1, &region_bits);
+    bits += region_bits;
+  }
+  return bits;
 }
 
 /*
  * new_choose_table:
  * -----------------
  * Choose the Huffman table that will encode ix[begin..end] with
- * the fewest bits.
+ * the fewest bits, returning the winning bit count via `*bits`.
  * Note: This code contains knowledge about the sizes and characteristics
  * of the Huffman tables as defined in the IS (Table B.7), and will not work
  * with any arbitrary tables.
  */
 int new_choose_table(int ix[GRANULE_SIZE], unsigned int begin,
-                     unsigned int end) {
+                     unsigned int end, int *bits) {
   int i, max;
   int choice[2];
   int sum[2];
 
   max = ix_max(ix, begin, end);
-  if (!max)
+  if (!max) {
+    *bits = 0;
     return 0;
+  }
 
   choice[0] = 0;
   choice[1] = 0;
@@ -635,14 +604,18 @@ int new_choose_table(int ix[GRANULE_SIZE], unsigned int begin,
     switch (choice[0]) {
     case 2:
       sum[1] = count_bit(ix, begin, end, 3);
-      if (sum[1] <= sum[0])
+      if (sum[1] <= sum[0]) {
         choice[0] = 3;
+        sum[0] = sum[1];
+      }
       break;
 
     case 5:
       sum[1] = count_bit(ix, begin, end, 6);
-      if (sum[1] <= sum[0])
+      if (sum[1] <= sum[0]) {
         choice[0] = 6;
+        sum[0] = sum[1];
+      }
       break;
 
     case 7:
@@ -652,8 +625,10 @@ int new_choose_table(int ix[GRANULE_SIZE], unsigned int begin,
         sum[0] = sum[1];
       }
       sum[1] = count_bit(ix, begin, end, 9);
-      if (sum[1] <= sum[0])
+      if (sum[1] <= sum[0]) {
         choice[0] = 9;
+        sum[0] = sum[1];
+      }
       break;
 
     case 10:
@@ -663,14 +638,18 @@ int new_choose_table(int ix[GRANULE_SIZE], unsigned int begin,
         sum[0] = sum[1];
       }
       sum[1] = count_bit(ix, begin, end, 12);
-      if (sum[1] <= sum[0])
+      if (sum[1] <= sum[0]) {
         choice[0] = 12;
+        sum[0] = sum[1];
+      }
       break;
 
     case 13:
       sum[1] = count_bit(ix, begin, end, 15);
-      if (sum[1] <= sum[0])
+      if (sum[1] <= sum[0]) {
         choice[0] = 15;
+        sum[0] = sum[1];
+      }
       break;
     }
   } else {
@@ -691,28 +670,13 @@ int new_choose_table(int ix[GRANULE_SIZE], unsigned int begin,
 
     sum[0] = count_bit(ix, begin, end, choice[0]);
     sum[1] = count_bit(ix, begin, end, choice[1]);
-    if (sum[1] < sum[0])
+    if (sum[1] < sum[0]) {
       choice[0] = choice[1];
+      sum[0] = sum[1];
+    }
   }
+  *bits = sum[0];
   return choice[0];
-}
-
-/*
- * bigv_bitcount:
- * --------------
- * Function: Count the number of bits necessary to code the bigvalues region.
- */
-int bigv_bitcount(int ix[GRANULE_SIZE], gr_info *gi) {
-  int bits = 0;
-  unsigned int table;
-
-  if ((table = gi->table_select[0])) /* region0 */
-    bits += count_bit(ix, 0, gi->address1, table);
-  if ((table = gi->table_select[1])) /* region1 */
-    bits += count_bit(ix, gi->address1, gi->address2, table);
-  if ((table = gi->table_select[2])) /* region2 */
-    bits += count_bit(ix, gi->address2, gi->address3, table);
-  return bits;
 }
 
 /*
@@ -796,11 +760,10 @@ int bin_search_StepSize(int desired_rate, int ix[GRANULE_SIZE],
     if (quantize(ix, next + half, config) > 8192)
       bit = 100000; /* fail */
     else {
-      calc_runlen(ix, cod_info);           /* rzero,count1,big_values */
-      bit = count1_bitcount(ix, cod_info); /* count1_table selection */
-      subdivide(cod_info, config);         /* bigvalues sfb division */
-      bigv_tab_select(ix, cod_info);       /* codebook selection */
-      bit += bigv_bitcount(ix, cod_info);  /* bit count */
+      calc_runlen(ix, cod_info);            /* rzero,count1,big_values */
+      bit = count1_bitcount(ix, cod_info);  /* count1_table selection */
+      subdivide(cod_info, config);          /* bigvalues sfb division */
+      bit += bigv_tab_select(ix, cod_info); /* codebook selection + bit count */
     }
 
     if (bit < desired_rate)
