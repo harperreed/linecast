@@ -476,6 +476,40 @@ mod models {
     }
 
     #[test]
+    fn model_single_slot_overwrite_returns_original_or_rejects() {
+        builder().check(|| {
+            let (mut publisher, ring) = CaptureBuffer::new(1, 1);
+            let first = ring.cursor_now().unwrap();
+            publisher
+                .publish(&[1, -1], 0x1_ffff_fffe, || 0x2_aaaa_5555)
+                .unwrap();
+            let reader_ring = ring.clone();
+            let reader = loom::thread::spawn(move || {
+                let mut cursor = first;
+                let mut out = [0; 2];
+                match reader_ring.read(&mut cursor, &mut out) {
+                    Ok(read) if read.frames == 1 => {
+                        assert_eq!(out, [1, -1]);
+                        let receipt = read.receipt.unwrap();
+                        assert_eq!(receipt.oldest_accepted_us, 0x1_ffff_fffe);
+                        assert_eq!(receipt.committed_at_us, 0x2_aaaa_5555);
+                        assert_eq!(
+                            (receipt.generation, receipt.source_start, receipt.source_end),
+                            (0, 0, 1)
+                        );
+                    }
+                    Err(ReadError::Retry | ReadError::Overrun) => assert_eq!(cursor, first),
+                    result => panic!("unexpected read {result:?}"),
+                }
+            });
+            publisher
+                .publish(&[2, -2], 0x3_1234_abcd, || 0x4_8765_dcba)
+                .unwrap();
+            reader.join().unwrap();
+        });
+    }
+
+    #[test]
     fn model_sequence_rollover_rejects_suspended_old_era() {
         builder().check(|| {
             let (mut publisher, ring) = CaptureBuffer::new(1, 1);

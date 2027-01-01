@@ -901,6 +901,20 @@ fn revoke_cancelled_play(
     true
 }
 
+/// Merges newly resolved leader(s) into the existing room list without dropping other discovered
+/// rooms when an early-match Play or retry lookup returns as soon as the target speaker answers.
+#[cfg_attr(not(target_os = "espidf"), allow(dead_code))]
+fn merge_discovered_leaders(current: &mut Vec<DiscoveryGroup>, discovered: Vec<DiscoveryGroup>) {
+    for group in discovered.into_iter().filter(|g| g.is_leader) {
+        if let Some(existing) = current.iter_mut().find(|g| g.player_id == group.player_id) {
+            *existing = group;
+        } else {
+            current.push(group);
+        }
+    }
+    current.sort_by(|a, b| a.name.cmp(&b.name));
+}
+
 #[cfg(target_os = "espidf")]
 mod device {
     use super::*;
@@ -1431,8 +1445,8 @@ mod device {
         fn resolve(&mut self, player: &str, lease: Lease) -> Result<DiscoveryGroup> {
             let groups = discover(Some(player), true, &self.network, lease)?;
             let group = resolve_group(&groups, player);
-            self.status.lock().unwrap().groups =
-                groups.into_iter().filter(|g| g.is_leader).collect();
+            // Reserve full list replacement for Command::Discover; Play/retry stops on first match.
+            merge_discovered_leaders(&mut self.status.lock().unwrap().groups, groups);
             group.ok_or_else(|| anyhow!("Selected player's current group leader is unavailable"))
         }
 
@@ -2810,6 +2824,35 @@ mod send_cancellation_tests {
         finish.send(()).unwrap();
         send_thread.join().unwrap().unwrap();
         drop((sonos_slot, diagnostic));
+    }
+
+    #[test]
+    fn resolve_merges_early_match_without_dropping_other_discovered_rooms() {
+        use std::net::Ipv4Addr;
+        let room_a = DiscoveryGroup {
+            player_id: "RINCON_A".into(),
+            group_id: "RINCON_A:1".into(),
+            name: "Living Room".into(),
+            household_id: "Sonos_TEST".into(),
+            host: Ipv4Addr::new(192, 0, 2, 10),
+            is_leader: true,
+        };
+        let room_b = DiscoveryGroup {
+            player_id: "RINCON_B".into(),
+            group_id: "RINCON_B:1".into(),
+            name: "Office".into(),
+            household_id: "Sonos_TEST".into(),
+            host: Ipv4Addr::new(192, 0, 2, 11),
+            is_leader: true,
+        };
+        let mut groups = vec![room_a.clone(), room_b.clone()];
+        // Early-match Play/retry returns only room A (with updated host) because A replied first.
+        let updated_a = DiscoveryGroup {
+            host: Ipv4Addr::new(192, 0, 2, 20),
+            ..room_a
+        };
+        merge_discovered_leaders(&mut groups, vec![updated_a.clone()]);
+        assert_eq!(groups, vec![updated_a, room_b]);
     }
 }
 

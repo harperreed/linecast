@@ -198,20 +198,21 @@ function poll(fn, ms) {
 // Input gain: one request, confirmed by reading the status back; the select is disabled meanwhile.
 let inputBusy = false;
 let lastInputGain = null;
+let inputVersion = 0;
 async function refreshInput() {
   const select = $('input-gain');
   if (!select || inputBusy) return;
+  const version = inputVersion;
   try {
     const response = await fetch('/api/input', { cache: 'no-store', signal: AbortSignal.timeout(2500) });
     if (!response.ok) throw new Error('Input gain unavailable');
     const status = await response.json();
+    if (inputBusy || version !== inputVersion) return;
     lastInputGain = String(status.gain_db);
-    if (!inputBusy) {
-      if (document.activeElement !== select) select.value = lastInputGain;
-      select.disabled = false;
-    }
+    if (document.activeElement !== select) select.value = lastInputGain;
+    select.disabled = false;
   } catch (error) {
-    if (!inputBusy) {
+    if (!inputBusy && version === inputVersion) {
       select.disabled = true;
       set('input-gain-note', 'textContent', 'Input gain unavailable; retrying…');
     }
@@ -221,6 +222,7 @@ async function sendInput(gainDb) {
   const select = $('input-gain');
   if (!select || inputBusy) return;
   inputBusy = true;
+  ++inputVersion;
   select.disabled = true;
   set('input-gain-note', 'textContent', 'Applying…');
   try {
@@ -238,6 +240,7 @@ async function sendInput(gainDb) {
     set('input-gain-note', 'textContent', error.message || 'Input gain request failed.');
   } finally {
     inputBusy = false;
+    ++inputVersion;
     select.disabled = false;
   }
 }
@@ -370,8 +373,12 @@ async function refreshSystem() {
     if (!metrics && !safe) throw new Error('/api/metrics');
     renderSystem(metrics, ota, input);
     set('system-status', 'textContent', `updated ${new Date().toLocaleTimeString()}`);
+    set('system-alert', 'textContent', '');
   } catch (error) {
-    if (seq === systemSeq) set('system-status', 'textContent', 'board unreachable, retrying…');
+    if (seq === systemSeq) {
+      set('system-status', 'textContent', 'board unreachable, retrying…');
+      set('system-alert', 'textContent', 'board unreachable, retrying…');
+    }
   }
 }
 if ($('system-image')) { refreshSystem(); poll(refreshSystem, 5000); }

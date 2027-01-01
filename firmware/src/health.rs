@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+use esp_idf_svc::hal::interrupt::IsrCriticalSection;
 use esp_idf_svc::sys::{self, esp};
 use esp_shazam_core::appliance_health::{
     self, classify_boot, BootRecord, Capture, Encoder, Inputs, Mode, Reason, ResetReason, Status,
@@ -17,11 +18,12 @@ use crate::provisioning::Service;
 /// The encoded boot record. `.rtc_noinit` is RTC memory that the bootloader and ESP-IDF's startup
 /// neither load nor clear, so it survives a software, panic or watchdog reset and is lost with
 /// power. Its content before the first `begin` is whatever the memory held: `classify_boot` trusts
-/// only a valid checksum. `RECORD_LOCK` serializes all 16-byte accesses so concurrent readers or
-/// `restart()` calls never observe a torn record or clobber a restart reason.
+/// only a valid checksum. `RECORD_CS` enters an ESP-IDF critical section (disabling local-core
+/// preemption and taking a cross-core portMUX spinlock) so a higher-priority task on the same core
+/// (`esp_timer` or `ota-restart`) can never preempt a holder and spin on it.
 #[link_section = ".rtc_noinit"]
 static RECORD: [AtomicU32; RECORD_BYTES / 4] = [const { AtomicU32::new(0) }; RECORD_BYTES / 4];
-static RECORD_LOCK: AtomicBool = AtomicBool::new(false);
+static RECORD_CS: IsrCriticalSection = IsrCriticalSection::new();
 /// Set by the first `restart` call. From then on nobody feeds the watchdog or rewrites the record.
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 static BOOT_DEADLINE: AtomicPtr<sys::esp_timer> = AtomicPtr::new(std::ptr::null_mut());
@@ -51,15 +53,8 @@ const POLL: Duration = Duration::from_secs(1);
 pub const SERIAL_POLL: Duration = Duration::from_millis(10);
 
 fn with_record_lock<T>(f: impl FnOnce() -> T) -> T {
-    while RECORD_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        std::hint::spin_loop();
-    }
-    let result = f();
-    RECORD_LOCK.store(false, Ordering::Release);
-    result
+    let _guard = RECORD_CS.enter();
+    f()
 }
 
 fn load_locked() -> [u8; RECORD_BYTES] {
@@ -103,6 +98,11 @@ pub fn is_healthy_for_ota() -> bool {
     Capture::from_code(observed as u8) == Capture::Ok
         && Encoder::from_code((observed >> 8) as u8) == Encoder::Healthy
         && (observed >> 16) != 0
+}
+
+/// Consecutive healthy seconds recorded by the 1 Hz supervisor; resets to 0 on any unhealthy tick.
+pub fn healthy_for_s() -> u32 {
+    HEALTHY_FOR_S.load(Ordering::Relaxed)
 }
 
 fn reset_reason() -> ResetReason {

@@ -286,8 +286,9 @@ mod tests {
     fn publication_after_recovery_deadline_cannot_rescue_delayed_observation() {
         let mut h = EncoderHealth::new();
         request(&mut h);
-        let mut o = input(4, 2);
+        let mut o = input(4, 1);
         o.reset_ack = 1;
+        o.output_epoch = 2;
         o.output_published_us = 4_000_001;
         assert_eq!(h.observe(5_000_000, Some(o)), Action::Terminal);
     }
@@ -340,7 +341,8 @@ mod tests {
     fn publication_without_ack_cannot_recover_and_time_regression_is_not_stall() {
         let mut h = EncoderHealth::new();
         request(&mut h);
-        let mut o = input(4, 2);
+        let mut o = input(4, 1);
+        o.output_epoch = 2;
         o.output_published_us = 3_000_000;
         assert_eq!(h.observe(3_000_000, Some(o)), Action::None);
         assert!(!h.is_healthy());

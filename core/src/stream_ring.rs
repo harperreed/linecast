@@ -5,12 +5,12 @@ compile_error!("capture-loom is host-only");
 #[cfg(feature = "capture-loom")]
 use loom::sync::atomic::{
     fence, AtomicI32, AtomicU32,
-    Ordering::{Acquire, Relaxed, SeqCst},
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 #[cfg(not(feature = "capture-loom"))]
 use std::sync::atomic::{
     fence, AtomicI32, AtomicU32,
-    Ordering::{Acquire, Relaxed, SeqCst},
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 #[derive(Debug)]
 /// Fixed shared history. Only its unique CaptureBuffer can publish or reset it.
@@ -355,6 +355,9 @@ impl StreamRing {
         if let Some(block) = block {
             let slot = ((head / self.block_frames as u64 - 1) % self.stamps.len() as u64) as usize;
             self.stamps[slot].store(sequence - 1, SeqCst);
+            // Pair with the reader's Acquire fence so relaxed payload stores cannot be observed
+            // before the odd busy stamp.
+            fence(Release);
             let base = 2 * slot * self.block_frames;
             // Relaxed payload stores are bracketed by the SeqCst odd/even slot stamps.
             for (destination, sample) in self.samples[base..base + block.len()].iter().zip(block) {

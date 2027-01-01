@@ -165,17 +165,20 @@ pub fn mark_valid_when_healthy(network: Network) {
         }
     }
     let spawned = HEALTH_THREAD.spawn(move || {
-        let mut up_since: Option<(u32, Instant)> = None;
+        let started = Instant::now();
+        let mut gate = ota_auth::ValidationGate::new();
+        let required_s = HEALTHY_AFTER.as_secs() as u32;
         loop {
             std::thread::sleep(Duration::from_secs(5));
             let snapshot = network.snapshot();
-            let healthy = snapshot.address.is_some() && crate::health::is_healthy_for_ota();
-            up_since = match (healthy, up_since) {
-                (false, _) => None,
-                (true, Some((gen, since))) if gen == snapshot.generation => Some((gen, since)),
-                (true, _) => Some((snapshot.generation, Instant::now())),
-            };
-            if up_since.is_some_and(|(_, since)| since.elapsed() >= HEALTHY_AFTER) {
+            if gate.observe(
+                started.elapsed(),
+                snapshot.address.is_some(),
+                snapshot.generation,
+                crate::health::is_healthy_for_ota(),
+                crate::health::healthy_for_s(),
+                required_s,
+            ) {
                 // A failed mark is not success: keep ticking so the next tick retries, and keep
                 // warning, since a mark that never lands means a rollback. Waiting on the handle is
                 // fine here: an upload in progress finishes first, then this slot is marked.

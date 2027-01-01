@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-function page(name = 'index') {
+function page(name = 'index', fetchImpl = () => new Promise(() => {})) {
   const nodes = new Map();
   const node = () => ({ textContent: '', value: '', checked: false, disabled: false,
     children: [], addEventListener() {}, removeAttribute() {},
@@ -17,7 +17,7 @@ function page(name = 'index') {
     return nodes.get(id) || null;
   }, createElement: node };
   const sandbox = { document, AbortSignal, setInterval() {}, Date,
-    fetch: () => new Promise(() => {}),
+    fetch: fetchImpl,
   };
   vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync('firmware/src/app.js', 'utf8'), sandbox);
@@ -427,22 +427,27 @@ test('the system page refresh works in safe mode, where only health and updates 
   assert.equal(p.get('system-mode').textContent, 'normal');
 });
 
-test('system page skips /api/sonos and skips 404 endpoints in safe mode, and flags degraded subsystems', async () => {
+test('system page skips /api/sonos on startup and skips 404 endpoints in safe mode, and flags degraded subsystems', async () => {
   const seen = [];
-  const p = page('system');
-  p.sandbox.fetch = async (url) => {
+  const p = page('system', async (url) => {
     seen.push(url);
     if (url === '/api/health') return { ok: true, json: async () => health({ mode: 'safe', consecutive_failures: 3 }) };
     if (url === '/api/ota') return { ok: true, json: async () => ({ running: 'ota_0', running_state: 'valid', validated: true, enabled: true, setting: 'on', update_slot: 'ota_1', update_slot_bytes: 2031616 }) };
     return { ok: false, json: async () => ({}) };
-  };
-  await p.sandbox.refreshSystem();
+  });
+  // Flush the startup refreshSystem() promise chain before checking recorded requests.
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(seen, ['/api/health', '/api/ota']);
+  assert.equal(p.get('system-alert').textContent, '');
   p.sandbox.renderHealth(health({ capture: 'stalled' }));
   assert.equal(p.get('system-sign-word').textContent, 'Degraded');
   assert.match(p.get('system-sign').className, /fault/);
   p.sandbox.renderSystem({ encoder: { kind: 'failure', reason: 'overrun' } }, null, null);
   assert.equal(p.get('system-encoder').textContent, 'failure: overrun');
+  // Connection failure updates the role="status" alert region.
+  p.sandbox.fetch = async () => ({ ok: false, json: async () => ({}) });
+  await p.sandbox.refreshSystem();
+  assert.equal(p.get('system-alert').textContent, 'board unreachable, retrying…');
 });
 
 test('playback page hides the whole song section when Shazam is off and handles HTTP errors', async () => {
@@ -451,7 +456,8 @@ test('playback page hides the whole song section when Shazam is off and handles 
   p.sandbox.fetch = async () => ({ ok: true, json: async () => state });
   await p.sandbox.refresh();
   assert.equal(p.get('song-section').hidden, true);
-  p.sandbox.fetch = async () => ({ ok: false, json: async () => ({ error: 'boom' }) });
+  // Return a valid state payload with ok: false so the test proves HTTP-status rejection.
+  p.sandbox.fetch = async () => ({ ok: false, json: async () => state });
   await p.sandbox.refresh();
   assert.equal(p.get('sign-word').textContent, 'No answer');
 });
