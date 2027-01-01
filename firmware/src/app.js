@@ -351,6 +351,7 @@ async function sendResume() {
 }
 $('system-resume')?.addEventListener('click', sendResume);
 let systemSeq = 0;
+let systemUnreachable = false;
 async function refreshSystem() {
   const seq = ++systemSeq;
   const get = async (url) => {
@@ -373,9 +374,15 @@ async function refreshSystem() {
     if (!metrics && !safe) throw new Error('/api/metrics');
     renderSystem(metrics, ota, input);
     set('system-status', 'textContent', `updated ${new Date().toLocaleTimeString()}`);
-    set('system-alert', 'textContent', '');
+    if (systemUnreachable) {
+      systemUnreachable = false;
+      set('system-alert', 'textContent', 'board reconnected');
+    } else {
+      set('system-alert', 'textContent', '');
+    }
   } catch (error) {
     if (seq === systemSeq) {
+      systemUnreachable = true;
       set('system-status', 'textContent', 'board unreachable, retrying…');
       set('system-alert', 'textContent', 'board unreachable, retrying…');
     }

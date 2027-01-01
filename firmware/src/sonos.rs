@@ -903,13 +903,19 @@ fn revoke_cancelled_play(
 
 /// Merges newly resolved leader(s) into the existing room list without dropping other discovered
 /// rooms when an early-match Play or retry lookup returns as soon as the target speaker answers.
+/// Players explicitly reported as non-leaders are removed so `status.groups` stays leader-only,
+/// matching `Command::Discover`, while unmentioned rooms remain available.
 #[cfg_attr(not(target_os = "espidf"), allow(dead_code))]
 fn merge_discovered_leaders(current: &mut Vec<DiscoveryGroup>, discovered: Vec<DiscoveryGroup>) {
-    for group in discovered.into_iter().filter(|g| g.is_leader) {
-        if let Some(existing) = current.iter_mut().find(|g| g.player_id == group.player_id) {
-            *existing = group;
+    for group in discovered {
+        if group.is_leader {
+            if let Some(existing) = current.iter_mut().find(|g| g.player_id == group.player_id) {
+                *existing = group;
+            } else {
+                current.push(group);
+            }
         } else {
-            current.push(group);
+            current.retain(|g| g.player_id != group.player_id);
         }
     }
     current.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2845,14 +2851,35 @@ mod send_cancellation_tests {
             host: Ipv4Addr::new(192, 0, 2, 11),
             is_leader: true,
         };
-        let mut groups = vec![room_a.clone(), room_b.clone()];
+        let room_c = DiscoveryGroup {
+            player_id: "RINCON_C".into(),
+            group_id: "RINCON_C:1".into(),
+            name: "Kitchen".into(),
+            household_id: "Sonos_TEST".into(),
+            host: Ipv4Addr::new(192, 0, 2, 12),
+            is_leader: true,
+        };
+        let mut groups = vec![room_c.clone(), room_a.clone(), room_b.clone()];
         // Early-match Play/retry returns only room A (with updated host) because A replied first.
         let updated_a = DiscoveryGroup {
             host: Ipv4Addr::new(192, 0, 2, 20),
             ..room_a
         };
         merge_discovered_leaders(&mut groups, vec![updated_a.clone()]);
-        assert_eq!(groups, vec![updated_a, room_b]);
+        assert_eq!(
+            groups,
+            vec![room_c.clone(), updated_a.clone(), room_b.clone()]
+        );
+
+        // If A regroups to follow B, discovery reports A as a non-leader and B as its leader:
+        // A's stale leader entry is removed while unmentioned room C stays in the list.
+        let follower_a = DiscoveryGroup {
+            group_id: room_b.group_id.clone(),
+            is_leader: false,
+            ..updated_a
+        };
+        merge_discovered_leaders(&mut groups, vec![follower_a, room_b.clone()]);
+        assert_eq!(groups, vec![room_c, room_b]);
     }
 }
 

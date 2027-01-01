@@ -444,10 +444,19 @@ test('system page skips /api/sonos on startup and skips 404 endpoints in safe mo
   assert.match(p.get('system-sign').className, /fault/);
   p.sandbox.renderSystem({ encoder: { kind: 'failure', reason: 'overrun' } }, null, null);
   assert.equal(p.get('system-encoder').textContent, 'failure: overrun');
-  // Connection failure updates the role="status" alert region.
+  // Connection failure updates the role="status" alert region, and recovery announces once.
   p.sandbox.fetch = async () => ({ ok: false, json: async () => ({}) });
   await p.sandbox.refreshSystem();
   assert.equal(p.get('system-alert').textContent, 'board unreachable, retrying…');
+  p.sandbox.fetch = async (url) => {
+    if (url === '/api/health') return { ok: true, json: async () => health({ mode: 'safe', consecutive_failures: 3 }) };
+    if (url === '/api/ota') return { ok: true, json: async () => ({ running: 'ota_0', running_state: 'valid', validated: true, enabled: true, setting: 'on', update_slot: 'ota_1', update_slot_bytes: 2031616 }) };
+    return { ok: false, json: async () => ({}) };
+  };
+  await p.sandbox.refreshSystem();
+  assert.equal(p.get('system-alert').textContent, 'board reconnected');
+  await p.sandbox.refreshSystem();
+  assert.equal(p.get('system-alert').textContent, '');
 });
 
 test('playback page hides the whole song section when Shazam is off and handles HTTP errors', async () => {
